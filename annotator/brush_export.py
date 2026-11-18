@@ -25,30 +25,61 @@ import numpy as np
 from brush import is_stale, write_csv
 
 
-def mirror_path(path, out_root):
+def common_base(entries):
+    """The deepest directory every slide in `entries` sits under, or None.
+
+    Only a suggestion for the GUI to show and the user to confirm -- it is deliberately
+    not used as a default.  It depends on which slides the project happens to hold: a
+    project of CBD slides alone has a common base one level deeper than the same project
+    with one Picks slide added, which would silently drop the cohort folder from the
+    export.
+    """
+    paths = [os.path.abspath(e.npz_path) for e in entries]
+    if not paths:
+        return None
+
+    return os.path.dirname(paths[0]) if len(paths) == 1 else os.path.commonpath(paths)
+
+
+def mirror_path(path, out_root, base=None):
     """Where `path` lands under the output root.
 
-    The source's own absolute path is recreated under out_root, with the drive and the
-    leading separator stripped so it joins as a relative path.  An archive at
-    /data/.../NEUSEG/MFC/CBD/<case>/<block>/<slide>.npz therefore exports to
-    <out_root>/data/.../NEUSEG/MFC/CBD/<case>/<block>/<slide>.npz -- the same structure,
-    so pointing a reader at the export means changing one root and nothing else.
+    base=None recreates the source's whole absolute path under out_root, drive and
+    leading separator stripped.  Nothing is cut, so nothing can be cut wrongly, and two
+    slides sharing a filename in different folders cannot collide.  The cost is depth:
+    an archive at /data/x/NEUSEG/MFC/CBD/<case>/<block>/s.npz exports to
+    <out_root>/data/x/NEUSEG/MFC/CBD/<case>/<block>/s.npz.
+
+    Passing `base` cuts that prefix off instead, so the same archive with
+    base=/data/x/NEUSEG exports to <out_root>/MFC/CBD/<case>/<block>/s.npz.  A path that
+    does not sit under `base` keeps its full structure rather than being forced, since
+    the alternative is two slides landing on top of each other.
     """
-    _, rest = os.path.splitdrive(os.path.abspath(path))
+    path = os.path.abspath(path)
+
+    if base is not None:
+        base = os.path.abspath(base)
+        if os.path.commonpath([path, base]) == base:
+            return os.path.join(out_root, os.path.relpath(path, base))
+
+    _, rest = os.path.splitdrive(path)
 
     return os.path.join(out_root, rest.lstrip("/\\"))
 
 
-def export_project(entries, store, out_root, progress=None):
+def export_project(entries, store, out_root, base=None, progress=None):
     """Write every slide in `entries` to `out_root`, edits applied.
 
     entries  : project.SlideEntry objects -- each has .name, .npz_path, .log_path
     store    : a brush.EditStore
     out_root : directory to write into; created if missing
+    base     : prefix to cut off each source path, so the export starts below it.  None
+               recreates the full path, which is always safe.  `common_base(entries)`
+               suggests one, but show it and let the user confirm rather than assuming
     progress : optional callable(done, total, slide_name), for the GUI's progress bar
 
     Returns a summary dict: how many slides were edited, copied, skipped and stale,
-    the CSV path, and a list of the stale slide names.
+    the CSV path, the base that was used, and a list of the stale slide names.
     """
     entries = list(entries)
     out_root = os.path.abspath(out_root)
@@ -61,7 +92,7 @@ def export_project(entries, store, out_root, progress=None):
             progress(done, len(entries), entry.name)
 
         # [2] Recreate this slide's own path under the output root
-        destination = mirror_path(entry.npz_path, out_root)
+        destination = mirror_path(entry.npz_path, out_root, base)
         os.makedirs(os.path.dirname(destination), exist_ok=True)
 
         record = store.load(entry.name)
@@ -89,7 +120,7 @@ def export_project(entries, store, out_root, progress=None):
         # [5] The log travels with its archive, unchanged -- nothing in it describes the
         # segmentation, only the scaling the pipeline read.
         if entry.log_path and os.path.exists(entry.log_path):
-            log_destination = mirror_path(entry.log_path, out_root)
+            log_destination = mirror_path(entry.log_path, out_root, base)
             os.makedirs(os.path.dirname(log_destination), exist_ok=True)
             shutil.copy2(entry.log_path, log_destination)
 
@@ -101,7 +132,7 @@ def export_project(entries, store, out_root, progress=None):
     write_csv(csv_path, rows)
 
     return {**counts, "total": len(entries), "csv": csv_path,
-            "stale": stale, "out_root": out_root}
+            "stale": stale, "out_root": out_root, "base": base}
 
 
 def _rebuild(source_npz, gm_mask, destination):
