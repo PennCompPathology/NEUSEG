@@ -1327,6 +1327,9 @@ class SlideAnnotator(QMainWindow):
         self.gm_polys = None
         self.wm_polys = None
         self.tissue_polys = None
+        # the brush holds its own copy of the masks, so it has to be told as well
+        if getattr(self, "brush", None) is not None:
+            self.brush.load_slide()
         self.update_ui_actions(False)
 
     def load_slide(self, idx):

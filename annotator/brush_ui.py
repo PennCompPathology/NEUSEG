@@ -14,14 +14,18 @@ import os
 
 import numpy as np
 import pdnl_sana as sana
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QButtonGroup, QHBoxLayout, QLabel, QPushButton,
-                               QRadioButton, QSlider, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog,
+                               QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+                               QProgressBar, QPushButton, QRadioButton, QSlider,
+                               QVBoxLayout, QWidget)
 
 from brush import BrushEdit, EditStore
+from brush_export import common_base
 
 MIN_RADIUS, MAX_RADIUS, DEFAULT_RADIUS = 3, 120, 25
 REFRESH_INTERVAL_MS = 50          # ~20 redraws a second while painting
+STRUCTURE_OPTIONS = 3             # how many levels of source structure the export offers
 
 
 class BrushWidget(QWidget):
@@ -99,6 +103,7 @@ class BrushController:
             lambda v: self.panel.radius_label.setText(str(v)))
         self.panel.undo_button.clicked.connect(self.undo)
         self.panel.discard_button.clicked.connect(self.discard)
+        self.panel.export_button.clicked.connect(self.export)
 
     # -- per-slide state ----------------------------------------------------
 
@@ -119,7 +124,10 @@ class BrushController:
         """
         window = self.window
         if window.gm_mask is None or window.slide_entry is None:
+            # No slide, so nothing to paint on.  Leaving brush mode on would let the
+            # next stroke land on a stale mask and be saved under the new slide's name.
             self.edit = None
+            self.set_active(False)
             return self.refresh_panel()
 
         gm = np.squeeze(window.gm_mask.img).astype(bool)
@@ -292,6 +300,14 @@ class BrushController:
         else:
             store.delete(name)            # an undone edit should not linger as a file
 
+    def export(self):
+        """Open the export dialog, once there is a project with slides in it."""
+        project = getattr(self.window, "project", None)
+        if project is None or not project.entries:
+            return self.window.error_dialog("Open a project with slides in it first.")
+
+        ExportDialog(self.window).exec()
+
     # -- panel state --------------------------------------------------------
 
     def refresh_panel(self):
@@ -324,3 +340,136 @@ class BrushController:
         run_button.setEnabled(not modified)
         run_button.setToolTip("Discard the brush edits to re-run NEUSEG"
                               if modified else "")
+
+
+class ExportWorker(QThread):
+    """Runs the project export off the GUI thread, reporting each slide."""
+
+    progress = Signal(int, int, str)     # done, total, slide name
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, entries, store, out_root, base):
+        super().__init__()
+        self.entries, self.store = entries, store
+        self.out_root, self.base = out_root, base
+
+    def run(self):
+        try:
+            from brush_export import export_project
+            self.finished_ok.emit(export_project(
+                self.entries, self.store, self.out_root, self.base,
+                progress=lambda d, t, n: self.progress.emit(d, t, n)))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class ExportDialog(QDialog):
+    """Pick where the export goes, and how much of the source structure to keep."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.setWindowTitle("Export NEUSEG archive")
+        self.window = window
+        self.worker = None
+
+        entries = window.project.entries
+        store = window.brush.store
+        edited = sum(1 for e in entries if store and store.has(e.name))
+
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+        layout.addWidget(QLabel(
+            f"{len(entries)} slides - {edited} with brush edits, "
+            f"{len(entries) - edited} unchanged"))
+
+        # where to write
+        row = QHBoxLayout()
+        self.out_field = QLineEdit()
+        row.addWidget(self.out_field)
+        browse = QPushButton("Browse...")
+        browse.clicked.connect(self.choose_folder)
+        row.addWidget(browse)
+        layout.addLayout(row)
+
+        # Flat first, because slides need not share a tree at all.  The structure
+        # options are the folders every slide really does sit under, so each one is a
+        # cut point that exists rather than a guess.
+        layout.addWidget(QLabel("Structure"))
+        self.structure = QComboBox()
+        self.bases = [None]
+        self.structure.addItem("Flat - filenames only")
+        # Only the first few levels above the shared folder: walking all the way to
+        # the filesystem root offers a dozen cut points nobody would pick.
+        base = common_base(entries)
+        while base and len(self.bases) <= STRUCTURE_OPTIONS:
+            parent = os.path.dirname(base)
+            if parent in ("", os.sep):
+                break
+            self.structure.addItem(os.path.relpath(entries[0].npz_path, parent))
+            self.bases.append(parent)
+            base = parent
+        layout.addWidget(self.structure)
+
+        self.progress = QProgressBar()
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: gray;")
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.clicked.connect(self.reject)
+        buttons.addWidget(self.cancel_button)
+        self.export_button = QPushButton("Export")
+        self.export_button.setDefault(True)
+        self.export_button.clicked.connect(self.start)
+        buttons.addWidget(self.export_button)
+        layout.addLayout(buttons)
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Export to")
+        if folder:
+            self.out_field.setText(folder)
+
+    def start(self):
+        out_root = self.out_field.text().strip()
+        if not out_root:
+            self.status.setText("Choose a folder to export to.")
+            return
+
+        self.export_button.setEnabled(False)
+        self.cancel_button.setEnabled(False)
+        self.progress.setRange(0, len(self.window.project.entries))
+        self.progress.show()
+
+        self.worker = ExportWorker(self.window.project.entries, self.window.brush.store,
+                                   out_root, self.bases[self.structure.currentIndex()])
+        self.worker.progress.connect(self.on_progress)
+        self.worker.finished_ok.connect(self.on_done)
+        self.worker.failed.connect(self.on_failed)
+        self.worker.start()
+
+    def on_progress(self, done, total, name):
+        self.progress.setValue(done)
+        self.status.setText(f"{done} / {total}   {name}")
+
+    def on_done(self, result):
+        lines = [f"{result['total']} slides written to {result['out_root']}",
+                 f"   {result['edited']} rebuilt with brush edits",
+                 f"   {result['copied']} copied unchanged"]
+        if result["skipped"]:
+            lines.append(f"   {result['skipped']} skipped - archive missing")
+        if result["renamed"]:
+            lines.append(f"   {len(result['renamed'])} renamed to avoid a name clash")
+        lines.append(f"   {os.path.basename(result['csv'])} written")
+        QMessageBox.information(self, "Export complete", "\n".join(lines))
+        self.accept()
+
+    def on_failed(self, message):
+        self.progress.hide()
+        self.export_button.setEnabled(True)
+        self.cancel_button.setEnabled(True)
+        self.status.setText(f"Export failed: {message}")
