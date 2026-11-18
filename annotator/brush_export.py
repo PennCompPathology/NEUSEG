@@ -22,7 +22,7 @@ import shutil
 
 import numpy as np
 
-from brush import is_stale, write_csv
+from brush import write_csv
 
 
 def common_base(entries):
@@ -111,15 +111,15 @@ def export_project(entries, store, out_root, base=None, progress=None):
                shared parent if there is one, to offer rather than to assume
     progress : optional callable(done, total, slide_name), for the GUI's progress bar
 
-    Returns a summary dict: how many slides were edited, copied, skipped and stale, the
-    CSV path, the base used, the stale slide names, and anything that had to be renamed.
+    Returns a summary dict: how many slides were edited, copied and skipped, the CSV
+    path, the base used, and anything that had to be renamed.
     """
     entries = list(entries)
     out_root = os.path.abspath(out_root)
     os.makedirs(out_root, exist_ok=True)
 
     plan, renamed = plan_destinations(entries, out_root, base)
-    rows, stale, counts = [], [], {"edited": 0, "copied": 0, "skipped": 0}
+    rows, counts = [], {"edited": 0, "copied": 0, "skipped": 0}
 
     for done, entry in enumerate(entries):
         if progress is not None:
@@ -144,8 +144,6 @@ def export_project(entries, store, out_root, base=None, progress=None):
             rows.append((entry.name, "No", 0, "", ""))
         else:
             # [4] Painted: rebuild the archive around the new mask
-            if is_stale(record):
-                stale.append(entry.name)
             _rebuild(entry.npz_path, record["gm_mask"], destination)
             counts["edited"] += 1
             rows.append((entry.name, "Yes", record["n_px_changed"],
@@ -164,7 +162,7 @@ def export_project(entries, store, out_root, base=None, progress=None):
     write_csv(csv_path, rows)
 
     return {**counts, "total": len(entries), "csv": csv_path,
-            "stale": stale, "renamed": renamed, "out_root": out_root, "base": base}
+            "renamed": renamed, "out_root": out_root, "base": base}
 
 
 def _rebuild(source_npz, gm_mask, destination):
