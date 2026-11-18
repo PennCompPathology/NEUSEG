@@ -92,6 +92,9 @@ THUMBNAIL_DOWNSAMPLE = 16
 MICRONS_PER_PIXEL = 0.5045
 
 ZOOM_STEP = 1.25
+# one wheel click reports 120; a trackpad sends a stream of much smaller deltas,
+# so they are accumulated to this much before a zoom step is taken
+WHEEL_NOTCH = 120
 
 # the slide name shares the toolbar with two legends, so it cannot be huge
 SLIDE_NAME_POINT_SIZE = 15
@@ -810,6 +813,7 @@ class SlideAnnotator(QMainWindow):
         self.TITLEBAR_HEIGHT = style.pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
 
         self.scale_factor = 1.0
+        self.wheel_delta = 0        # unspent Ctrl+wheel movement, see zoom_by_wheel
         self.source_frame = None
 
         # set once a project is adopted; no slide is loaded until then
@@ -968,6 +972,14 @@ class SlideAnnotator(QMainWindow):
         reached keyPressEvent. Real text entry still wins - otherwise a comment
         could not contain an "a" - and other windows are left alone.
         """
+        # Ctrl (Cmd on macOS, which Qt maps onto ControlModifier) plus the wheel
+        # zooms.  The filter is installed on the application, so the window has to be
+        # checked: otherwise a wheel over another window would zoom this one.
+        if (event.type() == QEvent.Type.Wheel
+                and event.modifiers() & Qt.ControlModifier
+                and isinstance(obj, QWidget) and obj.window() is self):
+            return self.zoom_by_wheel(event)
+
         if event.type() == QEvent.Type.KeyPress:
             focus = QApplication.focusWidget()
             if (focus is not None and focus.window() is self
@@ -1783,6 +1795,33 @@ class SlideAnnotator(QMainWindow):
         too_small = self.current_image.width() < 100 or self.current_image.height() < 100
         self.zoom_out_action.setEnabled(not too_small)
         self.zoom_in_action.setEnabled(True)
+
+    def zoom_by_wheel(self, event):
+        """Zoom a step per wheel notch, and swallow the event so nothing scrolls.
+
+        The deltas are accumulated rather than acted on one at a time: a mouse reports
+        120 units per click, but a trackpad sends a stream of small ones, and zooming on
+        every one of those would race away.  Going through the actions rather than
+        calling zoom_in and zoom_out means the wheel honours the same size limits the
+        menu items do.
+        """
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return False
+
+        # a reversal starts the count again, so changing direction responds at once
+        if delta * self.wheel_delta < 0:
+            self.wheel_delta = 0
+        self.wheel_delta += delta
+
+        while abs(self.wheel_delta) >= WHEEL_NOTCH:
+            step = WHEEL_NOTCH if self.wheel_delta > 0 else -WHEEL_NOTCH
+            self.wheel_delta -= step
+            action = self.zoom_in_action if step > 0 else self.zoom_out_action
+            if action.isEnabled():
+                action.trigger()
+
+        return True                 # consumed whether or not it reached a notch
 
     def reset_zoom(self):
         self.set_scale_factor(1.0)
