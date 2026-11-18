@@ -5,8 +5,10 @@ not it was painted: untouched slides are byte-for-byte copies, edited ones are r
 with the painted masks and freshly traced contours.  One complete directory is what lets
 downstream code change a single root path instead of deciding per slide where to look.
 
-The layout under the output root mirrors the sources', relative to their common parent,
-so a reader indexing `<root>/<cohort>/<case>/<block>/<slide>.npz` keeps working.
+Each file is recreated at its own source path under the output root, so the export is
+an exact copy of the directory structure the slides were imported from.  That keeps it
+independent of which slides happen to be in the project, and makes a filename collision
+between two different folders impossible.
 
 Re-running an export is safe and repeats itself: it reads only the archives and the
 edits, and holds no state of its own.
@@ -21,6 +23,20 @@ import shutil
 import numpy as np
 
 from brush import is_stale, write_csv
+
+
+def mirror_path(path, out_root):
+    """Where `path` lands under the output root.
+
+    The source's own absolute path is recreated under out_root, with the drive and the
+    leading separator stripped so it joins as a relative path.  An archive at
+    /data/.../NEUSEG/MFC/CBD/<case>/<block>/<slide>.npz therefore exports to
+    <out_root>/data/.../NEUSEG/MFC/CBD/<case>/<block>/<slide>.npz -- the same structure,
+    so pointing a reader at the export means changing one root and nothing else.
+    """
+    _, rest = os.path.splitdrive(os.path.abspath(path))
+
+    return os.path.join(out_root, rest.lstrip("/\\"))
 
 
 def export_project(entries, store, out_root, progress=None):
@@ -38,19 +54,14 @@ def export_project(entries, store, out_root, progress=None):
     out_root = os.path.abspath(out_root)
     os.makedirs(out_root, exist_ok=True)
 
-    # [1] Where the mirrored layout starts.  commonpath over one entry returns the file
-    # itself, so take the directory in that case.
-    sources = [e.npz_path for e in entries]
-    common = os.path.dirname(sources[0]) if len(sources) == 1 else os.path.commonpath(sources)
-
     rows, stale, counts = [], [], {"edited": 0, "copied": 0, "skipped": 0}
 
     for done, entry in enumerate(entries):
         if progress is not None:
             progress(done, len(entries), entry.name)
 
-        # [2] Mirror this slide's position under the output root
-        destination = os.path.join(out_root, os.path.relpath(entry.npz_path, common))
+        # [2] Recreate this slide's own path under the output root
+        destination = mirror_path(entry.npz_path, out_root)
         os.makedirs(os.path.dirname(destination), exist_ok=True)
 
         record = store.load(entry.name)
@@ -78,8 +89,9 @@ def export_project(entries, store, out_root, progress=None):
         # [5] The log travels with its archive, unchanged -- nothing in it describes the
         # segmentation, only the scaling the pipeline read.
         if entry.log_path and os.path.exists(entry.log_path):
-            shutil.copy2(entry.log_path,
-                         os.path.join(out_root, os.path.relpath(entry.log_path, common)))
+            log_destination = mirror_path(entry.log_path, out_root)
+            os.makedirs(os.path.dirname(log_destination), exist_ok=True)
+            shutil.copy2(entry.log_path, log_destination)
 
     if progress is not None:
         progress(len(entries), len(entries), "")
