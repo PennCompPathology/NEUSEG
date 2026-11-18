@@ -73,6 +73,7 @@ import pdnl_sana.logging
 # which directory it was launched from
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import project as prj
+from brush_ui import BrushController, BrushWidget
 
 # Cursor snapping walks the tissue/GM/WM contours so clicks land exactly on a
 # segmentation vertex. It is switched OFF: the one-click `Canvas.get_roi` path
@@ -932,6 +933,7 @@ class SlideAnnotator(QMainWindow):
         live marker to follow the cursor over the slide."""
         self.toggle_mouse_tracking(
             self.is_annotating
+            or getattr(getattr(self, "brush", None), "active", False)
             or (self.gmm_window is not None and self.gmm_window.isVisible()))
 
     def eventFilter(self, obj, event):
@@ -972,7 +974,16 @@ class SlideAnnotator(QMainWindow):
             Qt.Key_Less: self.load_previous_slide,
             Qt.Key_Comma: self.load_previous_slide,
         }
+        # while the brush is on, G and W pick the side it paints.  W starts a WM ROI
+        # otherwise, so the binding is modal rather than global.
+        if self.brush.active and key in (Qt.Key_G, Qt.Key_W):
+            self.brush.set_side(key == Qt.Key_G)
+            return True
+
         if key == Qt.Key_Escape:
+            if self.brush.active:
+                self.brush.set_active(False)
+                return True
             self.toggle_is_annotating(False)
             self.canvas.current_annotation = None
             return True
@@ -1146,6 +1157,9 @@ class SlideAnnotator(QMainWindow):
         super().mouseMoveEvent(event)
         p = self.event_to_image_coords(event)
 
+        if self.brush.move(p):
+            return
+
         # the cursor itself now shows the location, so the GMM window's marker
         # would just be a second crosshair left behind
         self.canvas.highlight = None
@@ -1225,11 +1239,21 @@ class SlideAnnotator(QMainWindow):
                 and 0 <= p.y() < self.canvas.height()):
             return
 
+        # the brush owns the mouse while it is on, so a stroke cannot also drop an
+        # ROI control point
+        if self.brush.press(self.event_to_image_coords(event)):
+            return
+
         # a click adds a control point, finishing the ROI once it is complete
         if self.is_annotating:
             self.canvas.select_point()
             if self.canvas.current_annotation is None or self.canvas.current_annotation.done:
                 self.save_current_annotation()
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.LeftButton:
+            self.brush.release()
 
     # -- slide discovery and loading ----------------------------------------
 
@@ -1365,6 +1389,9 @@ class SlideAnnotator(QMainWindow):
             self.segmentation_mask = self.tissue_mask.copy()
             self.segmentation_mask.img += self.wm_mask.img
             self.canvas.mask = self.segmentation_mask
+
+            # the brush adopts this slide, restoring its saved edit if it has one
+            self.brush.load_slide()
 
             # interpolated contours give the ROI boundaries smooth vertices
             self.canvas.gm_polys = (
@@ -1778,6 +1805,8 @@ class SlideAnnotator(QMainWindow):
         self.annotation_dock = self.add_dock("1 - Annotate", AnnotationWidget)
         self.overlay_dock = self.add_dock("2 - Display", OverlayWidget)
         self.segmentation_dock = self.add_dock("3 - Segmentation", SegmentationWidget)
+        self.brush_dock = self.add_dock("4 - Brush", BrushWidget)
+        self.brush = BrushController(self)
 
         # stack them rather than letting Qt tab them together
         for above, below in ((self.annotation_dock, self.overlay_dock),
