@@ -15,6 +15,7 @@ the expensive npz rebuild is left to brush_export.
 
 import csv
 import datetime
+import hashlib
 import math
 import os
 from collections import deque
@@ -176,9 +177,10 @@ class EditStore:
     def save(self, slide_name, edit, source_npz):
         """Write this slide's edit.  Called on mouse-release, so it stays small and fast.
 
-        The archive's size and mtime go in alongside the mask.  They are not used to
-        refuse anything -- they let the export report that a slide was painted over an
-        older segmentation instead of silently combining the two.
+        A digest of the mask that was painted over goes in alongside, with the archive's
+        size and mtime.  None of it refuses anything -- it lets the export report that a
+        slide was painted over an older segmentation instead of silently combining the
+        two.  See is_stale for why the digest is the part that decides.
         """
         stat = os.stat(source_npz)
         now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
@@ -194,7 +196,8 @@ class EditStore:
             n_px_changed=np.int64(edit.n_changed),
             source_npz=np.array(os.path.abspath(source_npz)),
             source_size=np.int64(stat.st_size),
-            source_mtime=np.float64(stat.st_mtime))
+            source_mtime=np.float64(stat.st_mtime),
+            source_gm_md5=np.array(mask_digest(edit.original)))
         os.replace(temp, self.path(slide_name))
 
     def load(self, slide_name):
@@ -214,6 +217,9 @@ class EditStore:
         record["n_px_changed"] = int(record["n_px_changed"])
         record["source_size"] = int(record["source_size"])
         record["source_mtime"] = float(record["source_mtime"])
+        # edits written before the digest existed still load
+        record["source_gm_md5"] = (str(record["source_gm_md5"])
+                                   if "source_gm_md5" in record else "")
         return record
 
     def delete(self, slide_name):
@@ -232,21 +238,42 @@ class EditStore:
                       if f.endswith(BRUSH_SUFFIX))
 
 
-def is_stale(record):
-    """Whether the archive changed after this edit was painted.
+def mask_digest(mask):
+    """Content hash of a mask, so an edit can tell what it was painted over."""
+    return hashlib.md5(np.ascontiguousarray(mask, bool).tobytes()).hexdigest()
 
-    Not an error, and the edit still loads: it means the GM mask was painted over an
-    older segmentation, so the export should say so rather than quietly pairing a new
-    feature heatmap with an old mask.  The 1 second tolerance is for filesystems that
-    round mtime when a file is copied.
+
+def is_stale(record):
+    """Whether the segmentation this edit was painted over has since changed.
+
+    Not an error, and the edit still loads: it means the GM mask was painted on top of
+    an older segmentation, so the export should say so rather than quietly pairing a new
+    feature heatmap with an old mask.
+
+    The question is whether the MASK changed, not whether the file did.  Copying,
+    rsyncing or moving an archive changes its mtime while its contents stay identical,
+    and warning about those would train the warning to be ignored.  So size and mtime
+    are only a fast path: if they still match, nothing was touched and the archive is
+    not read at all.  Otherwise the stored digest decides, which costs one small
+    decompression because np.load reads a single array lazily.
     """
     try:
         stat = os.stat(record["source_npz"])
     except OSError:
         return True                              # archive moved or is gone
 
-    return (stat.st_size != record["source_size"]
-            or abs(stat.st_mtime - record["source_mtime"]) > 1.0)
+    if (stat.st_size == record["source_size"]
+            and abs(stat.st_mtime - record["source_mtime"]) <= 1.0):
+        return False                             # untouched since the edit
+
+    if not record.get("source_gm_md5"):
+        return True                              # written before digests; assume stale
+
+    try:
+        with np.load(record["source_npz"], allow_pickle=False) as blob:
+            return mask_digest(blob["gm_mask"]) != record["source_gm_md5"]
+    except Exception:
+        return True                              # unreadable counts as changed
 
 
 def write_csv(path, rows):
