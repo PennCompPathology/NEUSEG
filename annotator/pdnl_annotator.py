@@ -155,6 +155,9 @@ CONTOUR_WIDTH = 5
 # the region fills reuse the boundary colours, so an outline and the area it
 # encloses read as the same class
 MASK_COLOURS = {"gm": CONTOUR_COLOURS["gm_csf"], "wm": CONTOUR_COLOURS["gm_wm"]}
+
+# the brush ring reuses those too, so its colour says which side a click will paint
+BRUSH_COLOURS = {True: MASK_COLOURS["gm"], False: MASK_COLOURS["wm"]}
 DEFAULT_MASK_OPACITY = 35
 
 # the kept span of the range slider
@@ -423,6 +426,8 @@ class Canvas(QLabel):
         self.is_annotating = False  # picks the cursor shape
         self.heatmap_legend = None  # (title, low, high) while the heatmap is on
         self.selected = set()       # indices highlighted from the ROI list
+        self.brush_radius = None    # brush size in image pixels, None when it is off
+        self.brush_gm = True        # which side the brush paints, for its colour
 
     def reset_annotations(self):
         self.annotations = []
@@ -552,6 +557,23 @@ class Canvas(QLabel):
         if p0 is None:
             return
         qp.drawEllipse(p0 * self.scale_factor, self.radius, self.radius)
+
+    def draw_brush(self, qp, p0):
+        """Ring showing exactly which pixels a click would paint.
+
+        Scaled by the zoom, so it covers the same pixels on screen that the stroke will
+        set, and left unfilled so the tissue under it stays readable.  Its colour is the
+        side being painted, which is what makes G and W visible without reading the dock.
+        """
+        if p0 is None or self.brush_radius is None:
+            return
+
+        qp.save()
+        qp.setPen(QPen(QColor(*BRUSH_COLOURS[self.brush_gm]), 2))
+        qp.setBrush(Qt.NoBrush)
+        radius = max(2, int(round(self.brush_radius * self.scale_factor)))
+        qp.drawEllipse(p0 * self.scale_factor, radius, radius)
+        qp.restore()
 
     def draw_line(self, qp, p0, p1):
         if p0 is None or p1 is None:
@@ -746,7 +768,9 @@ class Canvas(QLabel):
         # the cursor shape is the mode indicator: the green ring means a click
         # will place a control point, the crosshair means you are only looking
         if self.point is not None:
-            if self.is_annotating:
+            if self.brush_radius is not None:
+                self.draw_brush(qp, self.point)
+            elif self.is_annotating:
                 self.draw_circle(qp, self.point)
             else:
                 self.draw_crosshair(qp, self.point)

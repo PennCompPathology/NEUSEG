@@ -99,8 +99,8 @@ class BrushController:
         self.restore_contours = None  # the Display panel's setting before brush mode
 
         self.panel.toggle_button.toggled.connect(self.set_active)
-        self.panel.radius_slider.valueChanged.connect(
-            lambda v: self.panel.radius_label.setText(str(v)))
+        self.panel.radius_slider.valueChanged.connect(self.on_radius_changed)
+        self.panel.gm_button.toggled.connect(self.push_cursor_state)
         self.panel.undo_button.clicked.connect(self.undo)
         self.panel.discard_button.clicked.connect(self.discard)
         self.panel.export_button.clicked.connect(self.export)
@@ -174,9 +174,21 @@ class BrushController:
 
         # Qt delivers mouse moves without a button held only while tracking is on
         self.window.update_mouse_tracking()
+        self.push_cursor_state()
         self.refresh_panel()
 
     # -- painting -----------------------------------------------------------
+
+    def on_radius_changed(self, value):
+        self.panel.radius_label.setText(str(value))
+        self.push_cursor_state()
+
+    def push_cursor_state(self):
+        """Tell the canvas what ring to draw, or that there is none."""
+        canvas = self.window.canvas
+        canvas.brush_radius = (self.panel.radius_slider.value() if self.active else None)
+        canvas.brush_gm = self.painting_gm
+        canvas.update()
 
     def set_side(self, gm):
         """Choose which side the brush paints.  Bound to G and W in brush mode."""
@@ -197,13 +209,23 @@ class BrushController:
         return True
 
     def move(self, point):
-        """Mouse move: extend the stroke if the button is down."""
-        if not (self.active and self.painting):
+        """Mouse move: keep the ring under the cursor, and paint if the button is down.
+
+        Brush mode consumes every move, not just the ones while painting: the ring has
+        to follow the cursor to be of any use, and nothing else should be reacting to
+        the mouse while the brush owns it.
+        """
+        if not self.active:
             return False
 
-        here = (int(point[1]), int(point[0]))
-        self.apply(here, self.last_point)
-        self.last_point = here
+        # QPoint wants ints, and event_to_image_coords divides by the zoom
+        self.window.set_cursor_point(np.asarray(point, int))
+
+        if self.painting:
+            here = (int(point[1]), int(point[0]))
+            self.apply(here, self.last_point)
+            self.last_point = here
+
         return True
 
     def release(self):
