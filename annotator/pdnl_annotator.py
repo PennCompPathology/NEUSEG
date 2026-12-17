@@ -73,7 +73,7 @@ import pdnl_sana.logging
 # which directory it was launched from
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import project as prj
-from brush_ui import BrushController, BrushWidget
+from brush_ui import BrushController, BrushWidget, ERASER_COLOUR, draw_eraser
 
 # Cursor snapping walks the tissue/GM/WM contours so clicks land exactly on a
 # segmentation vertex. It is switched OFF: the one-click `Canvas.get_roi` path
@@ -160,7 +160,8 @@ CONTOUR_WIDTH = 5
 MASK_COLOURS = {"gm": CONTOUR_COLOURS["gm_csf"], "wm": CONTOUR_COLOURS["gm_wm"]}
 
 # the brush ring reuses those too, so its colour says which side a click will paint
-BRUSH_COLOURS = {True: MASK_COLOURS["gm"], False: MASK_COLOURS["wm"]}
+BRUSH_COLOURS = {True: MASK_COLOURS["gm"], False: MASK_COLOURS["wm"],
+                 None: ERASER_COLOUR}       # None = Remove tissue
 DEFAULT_MASK_OPACITY = 35
 
 # the kept span of the range slider
@@ -174,12 +175,18 @@ CONTOUR_LEGEND = "".join(
 
 # QC shows as a small colour chip in its own column, left of the row text, so
 # the glyphs and the slide name keep the theme's ordinary colour
-QC_DISPLAY = {"Minor errors": "#ffd600", "Fail": "#d32f2f"}
+QC_DISPLAY = {"Minor errors": "#ffd600", "Fail": "#d32f2f",
+              "Bad tissue": "#5d4037"}
 
-# bad tissue strikes the row through instead of taking the chip: the chip
-# carries the grade, so the two signals stay independent. Qt draws a font
-# strikeout in the text colour, which is why the name goes red with it.
+# bad tissue also strikes the row through, so unusable slides read as crossed
+# off at a glance. Qt draws a font strikeout in the text colour, which is why
+# the name goes red with it.
 QC_BAD_TISSUE_COLOUR = "#d32f2f"
+
+# the slide list can be grouped by QC verdict; groups appear in this order,
+# with unflagged slides first. "" is the empty status.
+QC_GROUPS = (("", "Normal"),) + tuple((s, s) for s in prj.QC_STATUSES)
+ORDER_PROJECT, ORDER_QC = "Project order", "Group by QC"
 QC_ICON_SIZE = 11
 
 # second chip slot: this slide has ratings recorded elsewhere
@@ -191,7 +198,7 @@ SUMMARY_PARTS = (("no_log",  "\u26a0", None,         "no _log.pkl"),
                  ("missing", "\u2717", None,         "archive not found"),
                  ("minor",   "\u25a0", "#c8a200",    "QC: minor errors"),
                  ("fail",    "\u25a0", "#d32f2f",    "QC: fail"),
-                 ("bad",     "\u2298", "#d32f2f",    "bad tissue"),
+                 ("bad",     "\u2298", "#d32f2f",    "QC: bad tissue"),
                  ("rated",   "\u25a0", RATED_COLOUR, "has ratings"))
 
 # ROI names the app generated itself. Only these are renumbered on delete -
@@ -219,6 +226,7 @@ GMM_COLORMAP = LinearSegmentedColormap.from_list(
 # keyPressEvent
 SHORTCUT_LEGEND = ("A / W  annotate \u00b7 ESC  cancel \u00b7 H  heatmap \u00b7 "
                    "D / S  density / size \u00b7 M  mask \u00b7 C  contours \u00b7 "
+                   "B  brush \u00b7 "
                    "< >  slide  ")
 
 
@@ -255,17 +263,15 @@ def entry_row(entry, n_annotations, qc=prj.QC_EMPTY, rated=False):
     done = f"{n_annotations} ROI(s) saved" if n_annotations else "no ROIs yet"
 
     colour = QC_DISPLAY.get(qc["status"])
-    flags = " + ".join(filter(None, [qc["status"],
-                                     "bad tissue" if qc["bad_tissue"] else ""]))
-    if flags:
-        tip = f"QC: {flags}\n{tip}"
+    if qc["status"]:
+        tip = f"QC: {qc['status']}\n{tip}"
     if rated:
         tip = f"Has ratings\n{tip}"
 
     return (f"{glyph} {mark:<3s} {entry.name}",
             row_icon(colour, rated) if (colour or rated) else QIcon(),
             f"{tip}\n{done}\n{entry.npz_path}",
-            qc["bad_tissue"])
+            qc["status"] == "Bad tissue")
 
 
 # ---------------------------------------------------------------------------
@@ -572,10 +578,16 @@ class Canvas(QLabel):
             return
 
         qp.save()
-        qp.setPen(QPen(QColor(*BRUSH_COLOURS[self.brush_gm]), 2))
+        colour = QColor(*BRUSH_COLOURS[self.brush_gm])
+        qp.setPen(QPen(colour, 2))
         qp.setBrush(Qt.NoBrush)
         radius = max(2, int(round(self.brush_radius * self.scale_factor)))
-        qp.drawEllipse(p0 * self.scale_factor, radius, radius)
+        centre = p0 * self.scale_factor
+        qp.drawEllipse(centre, radius, radius)
+
+        if self.brush_gm is None:              # Remove tissue: eraser at top right
+            draw_eraser(qp, centre.x() + 0.71 * radius + 6,
+                        centre.y() - 0.71 * radius - 6, colour)
         qp.restore()
 
     def draw_line(self, qp, p0, p1):
@@ -820,6 +832,7 @@ class SlideAnnotator(QMainWindow):
         self.project = None
         self.slide_entry = None
         self.slide_name = None
+        self.slide_idx = None
 
         # drives the progress bar between the worker's stage reports
         self.progress_timer = QTimer(self)
@@ -1002,6 +1015,7 @@ class SlideAnnotator(QMainWindow):
             Qt.Key_H: self.toggle_heatmap,
             Qt.Key_M: self.toggle_mask,
             Qt.Key_C: self.toggle_contours,
+            Qt.Key_B: lambda: self.brush.set_active(not self.brush.active),
             Qt.Key_D: lambda: self.select_feature(0),
             Qt.Key_S: lambda: self.select_feature(1),
             Qt.Key_Greater: self.load_next_slide,
@@ -1326,6 +1340,22 @@ class SlideAnnotator(QMainWindow):
         self.update_delete_button()
         self.setWindowTitle(f"SANA ROI Annotator - {self.project.name}")
 
+        # a rebuild drops the highlight; put it back on the slide on screen
+        if self.slide_name is not None and self.slide_idx is not None:
+            self.select_slide_row(self.slide_idx)
+            self.update_navigation_toolbar()
+
+    def change_slide_order(self):
+        """Switch the slide list between project order and QC groups."""
+        if self.project is not None:
+            self.refresh_project_panel()
+
+    def on_slide_row_changed(self, row):
+        """Load the slide behind a clicked row; group headers load nothing."""
+        idx = self.project_dock.widget.entry_at(row)
+        if idx is not None:
+            self.load_slide(idx)
+
     @property
     def slide_names(self):
         """Entry names, kept as a property so navigation logic is unchanged."""
@@ -1334,10 +1364,13 @@ class SlideAnnotator(QMainWindow):
     def select_slide_row(self, idx):
         """Keep the list highlight on the slide being shown, without the
         selection change looping back into another load."""
-        slide_list = self.project_dock.widget.slide_list
-        slide_list.blockSignals(True)
-        slide_list.setCurrentRow(idx)
-        slide_list.blockSignals(False)
+        panel = self.project_dock.widget
+        row = panel.rows.get(idx)
+        if row is None:
+            return
+        panel.slide_list.blockSignals(True)
+        panel.slide_list.setCurrentRow(row)
+        panel.slide_list.blockSignals(False)
 
         # setCurrentRow also selects, but with signals blocked nothing told the
         # delete button, which would then contradict what the list shows
@@ -1432,11 +1465,7 @@ class SlideAnnotator(QMainWindow):
             # the brush adopts this slide, restoring its saved edit if it has one
             self.brush.load_slide()
 
-            # interpolated contours give the ROI boundaries smooth vertices
-            self.canvas.gm_polys = (
-                [pdnl_sana.interpolate.interp_poly(x) for x in self.gm_polys]
-                + [pdnl_sana.interpolate.interp_poly(x) for x in self.gm_holes]
-            )
+            self.update_roi_contours()
 
             # both are derived from the masks, so they are built once here
             # rather than on every redraw
@@ -1486,11 +1515,27 @@ class SlideAnnotator(QMainWindow):
         self.fit_to_window()
         QTimer.singleShot(0, self.fit_to_window)
 
+    def neighbour_slide(self, step):
+        """The entry index step rows away in the list as shown, or None.
+
+        Grouped by QC, Previous / Next walk the groups top to bottom rather
+        than the project order, so a group can be reviewed in one pass.
+        """
+        order = self.project_dock.widget.order
+        if self.slide_idx not in order:
+            return None
+        pos = order.index(self.slide_idx) + step
+        return order[pos] if 0 <= pos < len(order) else None
+
     def load_previous_slide(self):
-        self.load_slide(self.slide_idx - 1)
+        idx = self.neighbour_slide(-1)
+        if idx is not None:
+            self.load_slide(idx)
 
     def load_next_slide(self):
-        self.load_slide(self.slide_idx + 1)
+        idx = self.neighbour_slide(+1)
+        if idx is not None:
+            self.load_slide(idx)
 
     # -- render chain -------------------------------------------------------
     #
@@ -1876,7 +1921,8 @@ class SlideAnnotator(QMainWindow):
 
         # stack them rather than letting Qt tab them together
         for above, below in ((self.annotation_dock, self.overlay_dock),
-                             (self.overlay_dock, self.segmentation_dock)):
+                             (self.overlay_dock, self.segmentation_dock),
+                             (self.segmentation_dock, self.brush_dock)):
             self.splitDockWidget(above, below, Qt.Vertical)
 
         panel = self.project_dock.widget
@@ -1884,7 +1930,8 @@ class SlideAnnotator(QMainWindow):
         panel.delete_button.pressed.connect(self.delete_selected_slides)
         panel.slide_list.itemSelectionChanged.connect(self.update_delete_button)
         panel.change_user_button.pressed.connect(self.change_user)
-        panel.slide_list.currentRowChanged.connect(self.load_slide)
+        panel.slide_list.currentRowChanged.connect(self.on_slide_row_changed)
+        panel.order_combo.currentIndexChanged.connect(self.change_slide_order)
         panel.slide_list.paths_dropped.connect(self.import_paths)
 
         overlays = self.overlay_dock.widget
@@ -1965,11 +2012,11 @@ class SlideAnnotator(QMainWindow):
         self.current_label.setText(self.slide_name)
         self.current_label.setFont(QFont("Arial", SLIDE_NAME_POINT_SIZE))
 
-        has_previous = self.slide_idx != 0
+        has_previous = self.neighbour_slide(-1) is not None
         self.previous_button.setEnabled(has_previous)
         self.previous_slide_action.setEnabled(has_previous)
 
-        has_next = self.slide_idx != len(self.slide_names) - 1
+        has_next = self.neighbour_slide(+1) is not None
         self.next_button.setEnabled(has_next)
         self.next_slide_action.setEnabled(has_next)
 
@@ -1981,6 +2028,10 @@ class SlideAnnotator(QMainWindow):
         self.next_slide_action = QAction("Open Next Slide", self, shortcut="Ctrl+>", triggered=self.load_next_slide, enabled=False)
         self.exit_action = QAction("Exit", self, shortcut="Ctrl+Q", triggered=self.close)
         self.reset_action = QAction("Reset Annotations", self, shortcut="Ctrl+R", triggered=self.reset_annotations, enabled=False)
+        # Ctrl is Cmd on macOS.  A text field with focus still gets its own Cmd+Z, as
+        # Qt lets the focused widget claim the shortcut first.
+        self.undo_stroke_action = QAction("Undo Brush Stroke", self, shortcut="Ctrl+Z",
+                                          triggered=lambda: self.brush.undo())
         self.zoom_in_action = QAction("Zoom In (25%)", self, shortcut="Ctrl+=", enabled=False, triggered=self.zoom_in)
         self.zoom_out_action = QAction("Zoom Out (25%)", self, shortcut="Ctrl+-", enabled=False, triggered=self.zoom_out)
         self.reset_zoom_action = QAction("Reset Zoom", self, shortcut="Ctrl+0", enabled=False, triggered=self.reset_zoom)
@@ -2005,6 +2056,7 @@ class SlideAnnotator(QMainWindow):
         self.file_menu.addAction(self.exit_action)
 
         self.edit_menu = QMenu("Edit", self)
+        self.edit_menu.addAction(self.undo_stroke_action)
         self.edit_menu.addAction(self.reset_action)
 
         self.view_menu = QMenu("View", self)
@@ -2034,6 +2086,7 @@ class SlideAnnotator(QMainWindow):
         self.annotation_dock.setVisible(flag)
         self.overlay_dock.setVisible(flag)
         self.segmentation_dock.setVisible(flag)
+        self.brush_dock.setVisible(flag)
         self.navigation_toolbar.setVisible(flag)
 
     # -- actions ------------------------------------------------------------
@@ -2190,9 +2243,12 @@ class SlideAnnotator(QMainWindow):
             return
 
         self.project.set_qc(self.slide_name, self.qc_window.status(),
-                            self.qc_window.bad_tissue.isChecked(),
                             self.qc_window.comments.text().strip())
-        self.refresh_slide_row()
+        if self.project_dock.widget.grouped:
+            # the slide may have changed group, so the whole list is rebuilt
+            self.refresh_project_panel()
+        else:
+            self.refresh_slide_row()
 
     def refresh_slide_row(self):
         """Redraw just the current slide's row, with every signal it carries.
@@ -2218,7 +2274,7 @@ class SlideAnnotator(QMainWindow):
     def delete_selected_slides(self):
         """Drop the selected slides, after confirming what will be removed."""
         panel = self.project_dock.widget
-        rows = sorted(i.row() for i in panel.slide_list.selectedIndexes())
+        rows = panel.selected_entries()
         entries = [self.project.entries[r] for r in rows]
         if not entries:
             return
@@ -2275,7 +2331,22 @@ class SlideAnnotator(QMainWindow):
         self.save_annotations()
         self.refresh_roi_list()
 
+    def update_roi_contours(self):
+        """Hand the canvas the GM contours a one-click ROI follows.
+
+        Rebuilt whenever the masks change -- slide load, NEUSEG run, brush edit -- so
+        an ROI always traces the boundary on screen, not the archive's original.
+        Interpolated so the ROI boundaries get smooth vertices.
+        """
+        self.canvas.gm_polys = (
+            [pdnl_sana.interpolate.interp_poly(x) for x in self.gm_polys]
+            + [pdnl_sana.interpolate.interp_poly(x) for x in self.gm_holes]
+        )
+
     def start_annotating_gm(self):
+        # annotating and painting both own the mouse, so starting an ROI ends brush
+        # mode; leaving it also rebuilds the contours from the painted mask
+        self.brush.set_active(False)
         self.canvas.current_annotation = Annotation(
             is_gm=True,
             is_wm=self.annotation_dock.widget.annotate_adjacent_wm.isChecked())
@@ -2283,6 +2354,7 @@ class SlideAnnotator(QMainWindow):
         self.toggle_is_annotating(True)
 
     def start_annotating_wm(self):
+        self.brush.set_active(False)
         self.canvas.current_annotation = Annotation(is_gm=False, is_wm=True)
         self.toggle_is_annotating(True)
 
@@ -2408,6 +2480,7 @@ class SlideAnnotator(QMainWindow):
         # these feed ROI snapping, not the drawing
         self.gm_polys, self.gm_holes = self.gm_mask.to_polygons()
         self.wm_polys, self.wm_holes = self.wm_mask.to_polygons()
+        self.update_roi_contours()
         self.plot_curves()
 
         self.gmm_result = result
@@ -2545,6 +2618,20 @@ class ProjectWidget(QWidget):
                                            for _, glyph, _, label in SUMMARY_PARTS))
         self.layout.addWidget(self.summary)
 
+        # project order, or the slides gathered under their QC verdict
+        order_layout = QHBoxLayout()
+        self.layout.addLayout(order_layout)
+        order_layout.addWidget(QLabel("Order:"))
+        self.order_combo = QComboBox()
+        self.order_combo.addItems([ORDER_PROJECT, ORDER_QC])
+        order_layout.addWidget(self.order_combo, 1)
+
+        # entry indices in the order shown, and entry index -> list row. Rows
+        # and entries only line up in project order: grouping reorders them
+        # and adds header rows
+        self.order = []
+        self.rows = {}
+
         # extended selection gives ctrl+A, shift-click and drag for free
         self.slide_list = SlideListWidget()
         self.slide_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -2569,15 +2656,58 @@ class ProjectWidget(QWidget):
 
         self.slide_list.blockSignals(True)
         self.slide_list.clear()
-        for entry in project.entries:
-            item = QListWidgetItem()
-            self.slide_list.addItem(item)
-            self.set_row(self.slide_list.count() - 1, entry,
-                         project.annotation_count(entry),
-                         project.qc_record(entry.name),
-                         project.is_rated(entry.name))
+        self.order, self.rows = [], {}
+
+        if self.grouped:
+            groups = [(label, [i for i, e in enumerate(project.entries)
+                               if project.qc_status(e.name) == status])
+                      for status, label in QC_GROUPS]
+        else:
+            groups = [(None, list(range(len(project.entries))))]
+
+        for label, members in groups:
+            if label is not None:
+                if not members:
+                    continue
+                self.add_header(f"{label}  ({len(members)})")
+            for idx in members:
+                entry = project.entries[idx]
+                item = QListWidgetItem()
+                item.setData(Qt.UserRole, idx)
+                self.slide_list.addItem(item)
+                self.rows[idx] = self.slide_list.count() - 1
+                self.order.append(idx)
+                self.set_row(idx, entry,
+                             project.annotation_count(entry),
+                             project.qc_record(entry.name),
+                             project.is_rated(entry.name))
         self.slide_list.blockSignals(False)
         self.update_summary(project)
+
+    @property
+    def grouped(self):
+        return self.order_combo.currentText() == ORDER_QC
+
+    def add_header(self, text):
+        """A bold, unselectable row naming the QC group below it."""
+        item = QListWidgetItem(text)
+        item.setFlags(Qt.NoItemFlags)
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+        item.setForeground(self.palette().color(QPalette.WindowText))
+        self.slide_list.addItem(item)
+
+    def entry_at(self, row):
+        """The entry index behind a list row, or None for a header."""
+        item = self.slide_list.item(row)
+        return None if item is None else item.data(Qt.UserRole)
+
+    def selected_entries(self):
+        """Entry indices of the selected rows, in project order."""
+        return sorted(i for i in (item.data(Qt.UserRole)
+                                  for item in self.slide_list.selectedItems())
+                      if i is not None)
 
     def update_summary(self, project):
         """Count the slides and everything flagged on them, nonzero parts only."""
@@ -2588,12 +2718,12 @@ class ProjectWidget(QWidget):
             elif entry.status == prj.STATUS_MISSING:
                 counts["missing"] += 1
 
-            record = project.qc_record(entry.name)
-            if record["status"] == "Minor errors":
+            status = project.qc_status(entry.name)
+            if status == "Minor errors":
                 counts["minor"] += 1
-            elif record["status"] == "Fail":
+            elif status == "Fail":
                 counts["fail"] += 1
-            if record["bad_tissue"]:
+            elif status == "Bad tissue":
                 counts["bad"] += 1
             if project.is_rated(entry.name):
                 counts["rated"] += 1
@@ -2606,8 +2736,10 @@ class ProjectWidget(QWidget):
 
     def set_row(self, idx, entry, n_annotations, qc=prj.QC_EMPTY, rated=False):
         """Fill in one row. Kept separate so a single slide can be refreshed
-        after it is annotated, rather than re-reading every project file."""
-        item = self.slide_list.item(idx)
+        after it is annotated, rather than re-reading every project file.
+        idx is the entry's index in the project, not its row in the list."""
+        row = self.rows.get(idx)
+        item = None if row is None else self.slide_list.item(row)
         if item is None:
             return
         text, icon, tip, struck = entry_row(entry, n_annotations, qc, rated)
@@ -2727,7 +2859,8 @@ class QCWindow(QWidget):
         self.slide_label.setStyleSheet("font-weight: bold;")
         self.layout.addWidget(self.slide_label)
 
-        # "None" is the cleared state, and is what removes the row from the sheet
+        # exactly one verdict per slide. "None" is the cleared state, and is
+        # what removes the row from the sheet (unless a comment is left)
         self.group = QButtonGroup(self)
         self.buttons = {}
         for label in ("None",) + prj.QC_STATUSES:
@@ -2736,10 +2869,6 @@ class QCWindow(QWidget):
             self.layout.addWidget(button)
             self.buttons[label] = button
         self.buttons["None"].setChecked(True)
-
-        # a flag, not a status: tissue can be unusable and still be graded
-        self.bad_tissue = QCheckBox("Bad tissue")
-        self.layout.addWidget(self.bad_tissue)
 
         self.layout.addWidget(QLabel("Comments (optional)"))
         self.comments = QLineEdit()
@@ -2761,7 +2890,6 @@ class QCWindow(QWidget):
         self.slide_label.setText(slide_name or "")
         self.buttons.get(record["status"] or "None",
                          self.buttons["None"]).setChecked(True)
-        self.bad_tissue.setChecked(record["bad_tissue"])
         self.comments.setText(record["comments"])
 
     def closeEvent(self, event):

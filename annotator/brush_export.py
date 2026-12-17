@@ -19,6 +19,7 @@ No Qt here either -- the annotator calls `export_project` and shows what it retu
 import json
 import os
 import shutil
+import sys
 
 import numpy as np
 
@@ -144,7 +145,8 @@ def export_project(entries, store, out_root, base=None, progress=None):
             rows.append((entry.name, "No", 0, "", ""))
         else:
             # [4] Painted: rebuild the archive around the new mask
-            _rebuild(entry.npz_path, record["gm_mask"], destination)
+            _rebuild(entry.npz_path, record["gm_mask"], destination,
+                     record.get("tissue_mask"))
             counts["edited"] += 1
             rows.append((entry.name, "Yes", record["n_px_changed"],
                          record["user"], record["modified_utc"]))
@@ -165,13 +167,18 @@ def export_project(entries, store, out_root, base=None, progress=None):
             "renamed": renamed, "out_root": out_root, "base": base}
 
 
-def _rebuild(source_npz, gm_mask, destination):
-    """Copy one archive with its GM/WM masks and contours replaced.
+def _rebuild(source_npz, gm_mask, destination, tissue_mask=None):
+    """Copy one archive with its GM/WM (and erased tissue) masks and contours replaced.
 
-    Everything else -- thumbnail, tissue mask, cells, feature heatmap -- is carried over
-    untouched: the brush changes where the GM/WM boundary sits, not what was measured.
+    Everything else -- thumbnail, cells, feature heatmap -- is carried over untouched:
+    the brush changes where the boundaries sit, not what was measured.
     """
-    # imported here so this module still imports when neuseg is not on the path
+    # imported here so this module still imports when neuseg is not on the path.
+    # neuseg is not installed; it sits beside annotator/, so the repo root has to be
+    # put on the path first, as the annotator's NEUSEG worker does.
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from neuseg.tissue import render_contours
 
     with np.load(source_npz, allow_pickle=False) as blob:
@@ -180,6 +187,11 @@ def _rebuild(source_npz, gm_mask, destination):
     # [1] Re-derive the pair from the painted GM.  Clipping to tissue and taking WM as
     # the complement is what keeps `gm | wm == tissue`, which cache_boundaries asserts.
     tissue = arrays["tissue_mask"][..., 0].astype(bool)
+    if tissue_mask is not None:
+        # the eraser only removes tissue, so the edit can never add any back
+        tissue &= np.asarray(tissue_mask, bool)
+        original = arrays["tissue_mask"]
+        arrays["tissue_mask"] = tissue.reshape(original.shape).astype(original.dtype)
     gm = np.asarray(gm_mask, bool) & tissue
     wm = tissue & ~gm
 

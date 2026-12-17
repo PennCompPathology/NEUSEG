@@ -11,10 +11,12 @@ than deferred to mouse-release, so a long stroke updates as it is drawn.
 """
 
 import os
+from html import escape
 
 import numpy as np
 import pdnl_sana as sana
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog,
                                QHBoxLayout, QLabel, QLineEdit, QMessageBox,
                                QProgressBar, QPushButton, QRadioButton, QSlider,
@@ -26,6 +28,29 @@ from brush_export import common_base
 MIN_RADIUS, MAX_RADIUS, DEFAULT_RADIUS = 3, 120, 25
 REFRESH_INTERVAL_MS = 50          # ~20 redraws a second while painting
 STRUCTURE_OPTIONS = 3             # how many levels of source structure the export offers
+ERASER_COLOUR = (230, 60, 60)     # the Remove tissue ring and icon
+
+
+def draw_eraser(qp, x, y, colour):
+    """A small tilted eraser centred on (x, y), its rubber end filled.  Shared by the
+    Remove tissue button's icon and the brush ring, so the two always match."""
+    qp.save()
+    qp.setPen(QPen(colour, 2))
+    qp.translate(x, y)
+    qp.rotate(-45)
+    qp.drawRect(-8, -4, 16, 8)
+    qp.fillRect(-8, -4, 6, 8, colour)
+    qp.restore()
+
+
+def eraser_icon():
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.transparent)
+    qp = QPainter(pixmap)
+    qp.setRenderHint(QPainter.Antialiasing)
+    draw_eraser(qp, 12, 12, QColor(*ERASER_COLOUR))
+    qp.end()
+    return QIcon(pixmap)
 
 
 class BrushWidget(QWidget):
@@ -36,9 +61,14 @@ class BrushWidget(QWidget):
         self.layout = QVBoxLayout()
         self.setLayout(self.layout)
 
+        modes = QHBoxLayout()
         self.toggle_button = QPushButton("Brush mode")
-        self.toggle_button.setCheckable(True)
-        self.layout.addWidget(self.toggle_button)
+        # no hotkey on purpose: erasing tissue is not something to trigger by accident
+        self.erase_button = QPushButton(eraser_icon(), "Remove tissue")
+        for button in (self.toggle_button, self.erase_button):
+            button.setCheckable(True)
+            modes.addWidget(button)
+        self.layout.addLayout(modes)
 
         # Which side the brush paints.  GM and WM partition the tissue, so these are
         # not two independent tools: painting one necessarily erases the other.
@@ -72,7 +102,11 @@ class BrushWidget(QWidget):
         self.status.setStyleSheet("color: gray;")
         self.layout.addWidget(self.status)
 
-        self.discard_button = QPushButton("Discard edits")
+        # back to NEUSEG's own masks: GM/WM painting and tissue erasing both go
+        self.discard_button = QPushButton("[RESET] Discard edits")
+        self.discard_button.setToolTip(
+            "Delete this slide's brush edits - GM/WM painting and removed tissue - "
+            "and go back to the NEUSEG segmentation")
         self.discard_button.setEnabled(False)
         self.layout.addWidget(self.discard_button)
 
@@ -93,12 +127,14 @@ class BrushController:
 
         self.edit = None              # BrushEdit for the current slide, None if no slide
         self.active = False
+        self.erasing = False          # Remove tissue rather than paint GM/WM
         self.painting = False         # is the mouse down
         self.last_point = None        # previous position of this stroke, (y, x)
         self.last_refresh = 0.0
         self.restore_contours = None  # the Display panel's setting before brush mode
 
-        self.panel.toggle_button.toggled.connect(self.set_active)
+        self.panel.toggle_button.toggled.connect(lambda on: self.set_active(on))
+        self.panel.erase_button.toggled.connect(lambda on: self.set_active(on, erase=True))
         self.panel.radius_slider.valueChanged.connect(self.on_radius_changed)
         self.panel.gm_button.toggled.connect(self.push_cursor_state)
         self.panel.undo_button.clicked.connect(self.undo)
@@ -138,26 +174,37 @@ class BrushController:
         record = store.load(window.slide_entry.name) if store else None
         if record is not None and record["gm_mask"].shape == gm.shape:
             self.edit.gm = record["gm_mask"].copy()
-            self.push_to_window(redraw=True)
+            if "tissue_mask" in record:
+                self.edit.tissue = record["tissue_mask"].copy()
+            # No redraw here: this runs partway through the window's load_slide, while
+            # the displayed frame is still the previous slide's, and drawing this
+            # slide's masks over it fails on the size mismatch.  load_slide rebuilds
+            # the boundaries and redraws once the new frame is in place.  The
+            # polygons are rebuilt now, though, because load_slide derives the
+            # canvas's snapping contours from them right after this returns.
+            self.push_to_window(redraw=False)
+            self.rebuild_polygons()
 
         self.refresh_panel()
 
-    def set_active(self, on):
-        """Enter or leave brush mode.
+    def set_active(self, on, erase=False):
+        """Enter or leave brush mode; erase=True is the Remove tissue variant.
 
         Contours are forced on while painting -- the contour is the only feedback that
         shows where the boundary actually moved -- and the Display panel's own setting
         is put back on the way out.
         """
         self.active = bool(on) and self.edit is not None
+        self.erasing = self.active and erase
 
-        # Signals are blocked while the button is synced: setChecked emits toggled,
+        # Signals are blocked while the buttons are synced: setChecked emits toggled,
         # which calls straight back in here, and the re-entrant call would capture the
         # contour setting this one is about to overwrite.
-        if self.panel.toggle_button.isChecked() != self.active:
-            self.panel.toggle_button.blockSignals(True)
-            self.panel.toggle_button.setChecked(self.active)
-            self.panel.toggle_button.blockSignals(False)
+        for button, checked in ((self.panel.toggle_button, self.active and not erase),
+                                (self.panel.erase_button, self.erasing)):
+            button.blockSignals(True)
+            button.setChecked(checked)
+            button.blockSignals(False)
 
         show_contours = self.window.overlay_dock.widget.show_contours
         if self.active:
@@ -190,13 +237,14 @@ class BrushController:
         canvas.brush_gm = self.painting_gm
         canvas.update()
 
+    @property
+    def painting_gm(self):
+        """True paints GM, False WM, None removes tissue -- what BrushEdit.paint takes."""
+        return None if self.erasing else self.panel.gm_button.isChecked()
+
     def set_side(self, gm):
         """Choose which side the brush paints.  Bound to G and W in brush mode."""
         (self.panel.gm_button if gm else self.panel.wm_button).setChecked(True)
-
-    @property
-    def painting_gm(self):
-        return self.panel.gm_button.isChecked()
 
     def press(self, point):
         """Mouse down: start a stroke.  `point` is (x, y) in image pixels."""
@@ -204,6 +252,7 @@ class BrushController:
             return False
 
         self.painting = True
+        self.edit.begin_stroke()
         self.last_point = (int(point[1]), int(point[0]))
         self.apply(self.last_point)
         return True
@@ -235,6 +284,7 @@ class BrushController:
 
         self.painting = False
         self.last_point = None
+        self.edit.end_stroke()                # the whole press-to-release is one undo
         self.push_to_window(redraw=True)      # unthrottled, so the last move is shown
         self.save()
         self.refresh_panel()
@@ -253,6 +303,10 @@ class BrushController:
             self.push_to_window(redraw=True)
 
     def undo(self):
+        """Take back the last stroke.  Bound to Cmd/Ctrl+Z, and only in brush mode,
+        like the button, so it never reaches into edits made out of sight."""
+        if not self.active or self.painting:
+            return
         if self.edit is None or self.edit.undo() is None:
             return
         self.push_to_window(redraw=True)
@@ -287,6 +341,8 @@ class BrushController:
             window.tissue_mask, self.edit.gm.astype(np.uint8))
         window.wm_mask = sana.image.frame_like(
             window.tissue_mask, self.edit.wm.astype(np.uint8))
+        window.tissue_mask = sana.image.frame_like(
+            window.tissue_mask, self.edit.tissue.astype(np.uint8))
 
         if redraw:
             window.cache_boundaries()
@@ -304,6 +360,8 @@ class BrushController:
 
         window.gm_polys, window.gm_holes = window.gm_mask.to_polygons()
         window.wm_polys, window.wm_holes = window.wm_mask.to_polygons()
+        window.tissue_polys, window.tissue_holes = window.tissue_mask.to_polygons()
+        window.update_roi_contours()          # so a new ROI follows the painted edge
 
         # 0 = background, 1 = GM, 2 = WM, which is what the cursor ray casting walks
         window.segmentation_mask = window.tissue_mask.copy()
@@ -339,9 +397,11 @@ class BrushController:
         modified = has_slide and self.edit.is_modified
 
         panel.toggle_button.setEnabled(has_slide)
-        for widget in (panel.gm_button, panel.wm_button, panel.radius_slider):
-            widget.setEnabled(self.active)
-        panel.undo_button.setEnabled(self.active and bool(self.edit._undo))
+        panel.erase_button.setEnabled(has_slide)
+        panel.radius_slider.setEnabled(self.active)
+        for widget in (panel.gm_button, panel.wm_button):
+            widget.setEnabled(self.active and not self.erasing)
+        panel.undo_button.setEnabled(self.active and self.edit.can_undo)
         panel.discard_button.setEnabled(modified)
 
         if not has_slide:
@@ -479,15 +539,55 @@ class ExportDialog(QDialog):
         self.status.setText(f"{done} / {total}   {name}")
 
     def on_done(self, result):
-        lines = [f"{result['total']} slides written to {result['out_root']}",
-                 f"   {result['edited']} rebuilt with brush edits",
-                 f"   {result['copied']} copied unchanged"]
+        """Summarise the export as a small table, with a button to open the folder.
+
+        Rich text rather than plain lines: QMessageBox lays plain text out in a
+        proportional font, so the old space-indented columns never lined up.
+        """
+        written = result["edited"] + result["copied"]
+        rows = [("#7b3fa0", "Rebuilt with brush edits", result["edited"]),
+                ("#888888", "Copied unchanged", result["copied"])]
         if result["skipped"]:
-            lines.append(f"   {result['skipped']} skipped - archive missing")
+            rows.append(("#c0392b", "Skipped (archive missing)", result["skipped"]))
         if result["renamed"]:
-            lines.append(f"   {len(result['renamed'])} renamed to avoid a name clash")
-        lines.append(f"   {os.path.basename(result['csv'])} written")
-        QMessageBox.information(self, "Export complete", "\n".join(lines))
+            rows.append(("#d68910", "Renamed to avoid a clash", len(result["renamed"])))
+
+        table = "".join(
+            f"<tr><td style='color:{colour}; padding-right:6px'>&#9679;</td>"
+            f"<td style='padding-right:18px'>{label}</td>"
+            f"<td align='right'><b>{count:,}</b></td></tr>"
+            for colour, label, count in rows)
+
+        html = (
+            f"<p style='font-size:15px'><b>{written:,} of {result['total']:,} slides "
+            f"exported</b></p>"
+            f"<table cellspacing='0' cellpadding='2'>{table}</table>"
+            f"<p style='margin-top:10px'>Folder<br>"
+            f"<code>{escape(result['out_root'])}</code></p>"
+            f"<p>Summary sheet<br><code>{escape(os.path.basename(result['csv']))}"
+            f"</code></p>")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("Export complete")
+        box.setIcon(QMessageBox.Critical if result["skipped"] and not written
+                    else QMessageBox.Warning if result["skipped"]
+                    else QMessageBox.Information)
+        box.setTextFormat(Qt.RichText)
+        box.setText(html)
+
+        # The full rename list can be long, so it goes behind "Show Details..."
+        # rather than into the table.
+        if result["renamed"]:
+            box.setDetailedText("Renamed to avoid a name clash:\n" + "\n".join(
+                f"  {name}  ->  {new}" for name, new in result["renamed"]))
+
+        open_button = box.addButton("Open Folder", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Ok)
+        box.setDefaultButton(QMessageBox.Ok)
+        box.exec()
+
+        if box.clickedButton() is open_button:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(result["out_root"]))
         self.accept()
 
     def on_failed(self, message):

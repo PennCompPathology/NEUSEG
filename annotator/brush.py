@@ -71,15 +71,17 @@ class BrushEdit:
     """The working GM mask for one slide, with undo.
 
     gm       : the mask being edited, (h, w) bool
-    tissue   : painting is clipped to this, so nothing can be painted off the section
-    original : NEUSEG's GM mask, kept to measure what changed and to revert to
+    tissue   : painting is clipped to this; the eraser removes from it
+    original, original_tissue : NEUSEG's masks, to measure what changed and revert to
     """
 
     def __init__(self, gm_mask, tissue_mask, max_undo=40):
         self.gm = np.asarray(gm_mask, bool).copy()
-        self.tissue = np.asarray(tissue_mask, bool)
-        self.original = np.asarray(gm_mask, bool).copy()
+        self.tissue = np.asarray(tissue_mask, bool).copy()
+        self.original = self.gm.copy()
+        self.original_tissue = self.tissue.copy()
         self._undo = deque(maxlen=max_undo)
+        self._stroke = None        # segments of the stroke in progress, None between strokes
 
     @property
     def wm(self):
@@ -89,14 +91,16 @@ class BrushEdit:
     @property
     def n_changed(self):
         """How many pixels differ from NEUSEG's result."""
-        return int((self.gm != self.original).sum())
+        return int(((self.gm != self.original)
+                    | (self.tissue != self.original_tissue)).sum())
 
     @property
     def is_modified(self):
         return self.n_changed > 0
 
     def paint(self, p0, p1, radius, gm):
-        """Paint one stroke segment.  gm=True paints GM, gm=False paints WM.
+        """Paint one stroke segment.  gm=True paints GM, False paints WM, and None
+        erases tissue (it stops being GM or WM).
 
         Returns the (y0, y1, x0, x1) box that changed, or None if nothing did, so the
         caller can repaint just that part of the display.
@@ -107,35 +111,75 @@ class BrushEdit:
         # Only the stroke's bounding box is snapshotted for undo.  A full mask is 3 MB,
         # so a 40-step history of whole copies would cost 120 MB; a stroke's box is
         # typically a few KB.
-        before = self.gm[y0:y1, x0:x1].copy()
+        before = np.stack([self.gm[y0:y1, x0:x1], self.tissue[y0:y1, x0:x1]])
 
-        stroke(self.gm, p0, p1, radius, gm)
+        if gm is None:
+            stroke(self.tissue, p0, p1, radius, False)
+        else:
+            stroke(self.gm, p0, p1, radius, gm)
 
         # Clip to tissue inside the box only.  Painting GM outside the section is
         # discarded here rather than guarded against while drawing, so the brush can be
-        # used sloppily along the edge.  Erasing needs no clip: False stays False.
+        # used sloppily along the edge.  The same clip drops GM under erased tissue.
         self.gm[y0:y1, x0:x1] &= self.tissue[y0:y1, x0:x1]
 
-        if np.array_equal(before, self.gm[y0:y1, x0:x1]):
+        if np.array_equal(before, [self.gm[y0:y1, x0:x1], self.tissue[y0:y1, x0:x1]]):
             return None                          # painted over what was already there
 
-        self._undo.append((box, before))
+        if self._stroke is not None:
+            self._stroke.append((box, before))
+        else:
+            self._undo.append((box, before))     # a lone segment is its own undo step
         return box
+
+    def begin_stroke(self):
+        """Mouse down: collect the segments that follow into one undo step."""
+        self.end_stroke()
+        self._stroke = []
+
+    def end_stroke(self):
+        """Mouse up: fold the stroke's segments into a single undo entry.
+
+        The segments overlap, so rather than keep one snapshot each, they are played
+        backwards over the stroke's whole box to recover what was there before the
+        mouse went down -- one snapshot per stroke, however long it was.
+        """
+        segments, self._stroke = self._stroke, None
+        if not segments:
+            return
+
+        y0 = min(b[0] for b, _ in segments)
+        y1 = max(b[1] for b, _ in segments)
+        x0 = min(b[2] for b, _ in segments)
+        x1 = max(b[3] for b, _ in segments)
+
+        before = np.stack([self.gm[y0:y1, x0:x1], self.tissue[y0:y1, x0:x1]])
+        for (sy0, sy1, sx0, sx1), seg_before in reversed(segments):
+            before[:, sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = seg_before
+
+        self._undo.append(((y0, y1, x0, x1), before))
+
+    @property
+    def can_undo(self):
+        return bool(self._undo)
 
     def undo(self):
         """Put back the last stroke.  Returns its box, or None if there is nothing."""
+        self.end_stroke()
         if not self._undo:
             return None
 
         box, before = self._undo.pop()
         y0, y1, x0, x1 = box
-        self.gm[y0:y1, x0:x1] = before
+        self.gm[y0:y1, x0:x1], self.tissue[y0:y1, x0:x1] = before
         return box
 
     def revert(self):
         """Throw away every edit and go back to NEUSEG's mask."""
         self.gm = self.original.copy()
+        self.tissue = self.original_tissue.copy()
         self._undo.clear()
+        self._stroke = None
 
     def _stroke_box(self, p0, p1, radius):
         """Bounding box of a stroke, grown by the radius and clipped to the mask."""
@@ -188,6 +232,7 @@ class EditStore:
         np.savez_compressed(
             temp,
             gm_mask=edit.gm,
+            tissue_mask=edit.tissue,
             user=np.array(self.user),
             modified_utc=np.array(now),
             n_px_changed=np.int64(edit.n_changed),
@@ -207,6 +252,9 @@ class EditStore:
 
         # np.load hands back 0-d arrays for the scalars, so restore them
         record["gm_mask"] = record["gm_mask"].astype(bool)
+        # edits saved before the eraser existed have no tissue mask
+        if "tissue_mask" in record:
+            record["tissue_mask"] = record["tissue_mask"].astype(bool)
         record["user"] = str(record["user"])
         record["modified_utc"] = str(record["modified_utc"])
         record["source_npz"] = str(record["source_npz"])

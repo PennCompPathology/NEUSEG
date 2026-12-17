@@ -37,14 +37,16 @@ ANNOTATION_SUFFIX = "_annotations.geojson"
 LOG_SUFFIX = "_log.pkl"
 
 # quality control lives in one sheet per project; the statuses are expected to
-# grow, so everything downstream reads them from this tuple
+# grow, so everything downstream reads them from this tuple. A slide takes at
+# most one of them - bad tissue is a verdict of its own, not a flag on a grade.
 QC_SUFFIX = "_QC.csv"
-QC_STATUSES = ("Minor errors", "Fail")
+QC_STATUSES = ("Minor errors", "Fail", "Bad tissue")
 
-# bad tissue is a flag rather than a status: a slide can be unusable tissue and
-# still be graded, so it gets its own column
-QC_COLUMNS = ("Slidename", "QC Status", "Bad Tissue", "Comments")
-QC_EMPTY = {"status": "", "bad_tissue": False, "comments": ""}
+QC_COLUMNS = ("Slidename", "QC Status", "Comments")
+QC_EMPTY = {"status": "", "comments": ""}
+
+# sheets written before bad tissue became a status carried it in its own column
+LEGACY_BAD_TISSUE_COLUMN = "Bad Tissue"
 
 # an archive is only a slide if it carries every array the annotator renders;
 # a partial pipeline run is rejected at import rather than failing on load
@@ -225,7 +227,9 @@ class Project:
         """Load the QC sheet into {slide name: record}.
 
         Missing columns read as empty, so a sheet written before a column
-        existed still loads.
+        existed still loads. An old sheet's "Bad Tissue" = Yes becomes the Bad
+        tissue status, overriding any grade it was paired with; that grade is
+        kept in the comments so nothing is silently lost.
         """
         qc = {}
         if not os.path.exists(self.qc_path):
@@ -234,12 +238,21 @@ class Project:
             with open(self.qc_path, newline="") as fp:
                 for row in csv.DictReader(fp):
                     name = (row.get(QC_COLUMNS[0]) or "").strip()
-                    if name:
-                        qc[name] = {
-                            "status": (row.get(QC_COLUMNS[1]) or "").strip(),
-                            "bad_tissue": (row.get(QC_COLUMNS[2]) or "").strip().lower()
-                                          in ("yes", "true", "1"),
-                            "comments": (row.get(QC_COLUMNS[3]) or "").strip()}
+                    if not name:
+                        continue
+                    status = (row.get(QC_COLUMNS[1]) or "").strip()
+                    comments = (row.get(QC_COLUMNS[2]) or "").strip()
+                    legacy_bad = ((row.get(LEGACY_BAD_TISSUE_COLUMN) or "")
+                                  .strip().lower() in ("yes", "true", "1"))
+                    if legacy_bad and status != "Bad tissue":
+                        if status:
+                            note = f"(was also: {status})"
+                            comments = f"{comments} {note}".strip()
+                        status = "Bad tissue"
+                    if status and status not in QC_STATUSES:
+                        status = ""
+                    if status or comments:
+                        qc[name] = {"status": status, "comments": comments}
         except Exception:
             pass
         return qc
@@ -250,7 +263,7 @@ class Project:
         Rewriting rather than appending is what keeps the order matching the
         panel and drops rows for slides that have been removed.
         """
-        rows = [(e.name, r["status"], "Yes" if r["bad_tissue"] else "", r["comments"])
+        rows = [(e.name, r["status"], r["comments"])
                 for e in self.entries for r in [self.qc.get(e.name)] if r]
         if not rows and not os.path.exists(self.qc_path):
             return
@@ -259,15 +272,14 @@ class Project:
             writer.writerow(QC_COLUMNS)
             writer.writerows(rows)
 
-    def set_qc(self, name, status, bad_tissue, comments):
+    def set_qc(self, name, status, comments):
         """Record or clear one slide's QC, then rewrite the sheet.
 
         The row is kept while anything is set, so a comment on its own is not
         silently thrown away.
         """
-        if status or bad_tissue or comments:
-            self.qc[name] = {"status": status, "bad_tissue": bad_tissue,
-                             "comments": comments}
+        if status or comments:
+            self.qc[name] = {"status": status, "comments": comments}
         else:
             self.qc.pop(name, None)
         self.write_qc()
