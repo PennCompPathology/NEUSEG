@@ -29,6 +29,8 @@ Usage:
 
 import os
 import sys
+import math
+import pickle
 import json
 import fnmatch
 import datetime
@@ -51,16 +53,19 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
 from matplotlib.colors import LinearSegmentedColormap
 
-from PySide6.QtCore import (Qt, QPoint, QPointF, QLine, QTimer, Signal,
-                            QThread, QEvent, QRect)
+from PySide6.QtCore import (Qt, QPoint, QPointF, QSize, QLine, QTimer, Signal,
+                            QThread, QEvent, QRect, QRectF)
 from PySide6.QtGui import (QImage, QPixmap, QPalette, QPainter, QAction, QPen,
-                           QFont, QColor, QBrush, QCursor, QIcon)
+                           QFont, QFontMetrics, QColor, QBrush, QCursor, QIcon,
+                           QPolygonF, QFontDatabase, QTransform)
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox,
-    QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QDialog, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy,
-    QSlider, QSpinBox, QStyle, QToolBar, QVBoxLayout, QWidget,
+    QDockWidget, QFileDialog, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
+    QInputDialog, QLabel, QLineEdit, QDialog, QListWidget,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QRadioButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle,
+    QStyledItemDelegate, QStyleOptionViewItem, QTabWidget, QToolBar, QToolButton,
+    QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 import pdnl_sana as sana
@@ -73,6 +78,7 @@ import pdnl_sana.logging
 # which directory it was launched from
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import project as prj
+import annotation_parsing as ap
 from brush_ui import BrushController, BrushWidget, ERASER_COLOUR, draw_eraser
 
 # Cursor snapping walks the tissue/GM/WM contours so clicks land exactly on a
@@ -86,8 +92,9 @@ SNAP_TO_SEGMENTATION = False
 # 0 background, 1 grey matter, 2 white matter
 BACKGROUND, WHITE_MATTER = 0, 2
 
-# microns-per-pixel scaling used to turn the GM width spinbox (microns) into a
-# pixel half-width at thumbnail resolution
+# the real scale comes from each slide's _log.pkl (mpp x the thumbnail level's
+# downsample), since thumbnails differ - some 8x, some 16x. These are only the
+# fallback for a slide imported without its log: a 16x thumbnail at 0.5045 mpp
 THUMBNAIL_DOWNSAMPLE = 16
 MICRONS_PER_PIXEL = 0.5045
 
@@ -95,6 +102,16 @@ ZOOM_STEP = 1.25
 # one wheel click reports 120; a trackpad sends a stream of much smaller deltas,
 # so they are accumulated to this much before a zoom step is taken
 WHEEL_NOTCH = 120
+# the view turns this many degrees per wheel notch with Alt / Option held;
+# a trackpad's small deltas turn it proportionally, so it moves smoothly
+ROTATE_DEGREES_PER_NOTCH = 3.0
+# the rotation is written to the project once the slider has rested this long,
+# rather than on every step of a drag
+ROTATION_SAVE_DELAY_MS = 600
+# the rotation dial over the slide's bottom-right corner, and its gap above
+# the scale bar
+DIAL_SIZE = 100
+DIAL_GAP = 6
 
 # the slide name shares the toolbar with two legends, so it cannot be huge
 SLIDE_NAME_POINT_SIZE = 15
@@ -121,6 +138,12 @@ DEFAULT_RUN_SECONDS = 21.0
 LEGEND_SIZE = (190, 48)
 LEGEND_PAD = 10
 
+# the scale bar, bottom right of the visible canvas (the heatmap legend holds
+# the top right). Its length is the largest 1 / 2 / 5 x 10^n microns that fits
+# in about this many screen pixels, so it re-picks a round number as you zoom
+SCALE_BAR_TARGET_PX = 120
+SCALE_BAR_THICKNESS = 4
+
 # the histogram samples every Nth tissue pixel so it stays cheap to redraw
 HISTOGRAM_STRIDE = 4
 HISTOGRAM_BINS = 90
@@ -135,8 +158,13 @@ HISTOGRAM_EDGE = "#4a4a4a"
 # rather than in pixels keeps the same proportions on any monitor - a fixed
 # size ends up filling a laptop screen entirely. The user is still free to drag
 # the window or its edges afterwards, and nothing moves it back.
-WINDOW_SCREEN_FRACTION = 0.72
+WINDOW_SCREEN_FRACTION = 0.90
 WINDOW_ASPECT = 16 / 10
+# the least a side panel shrinks to before it scrolls, below its title bar
+DOCK_MIN_HEIGHT = 40
+# panel title bars: tinted so each panel's start stands out
+DOCK_TITLE_BACKGROUND = "#455a64"
+DOCK_TITLE_TEXT = "#ffffff"
 
 # how each project entry is marked in the slide list: glyph, colour, tooltip.
 # an entry only exists once an .npz has been imported, so a bare log sidecar
@@ -173,33 +201,70 @@ CONTOUR_LEGEND = "".join(
     for key, label in (("gm_csf", "GM/CSF"), ("gm_wm", "GM/WM"),
                        ("wm_csf", "WM/CSF"))) + "&nbsp;&nbsp;"
 
-# QC shows as a small colour chip in its own column, left of the row text, so
-# the glyphs and the slide name keep the theme's ordinary colour
-QC_DISPLAY = {"Minor errors": "#ffd600", "Fail": "#d32f2f",
-              "Bad tissue": "#5d4037"}
+# each QC axis gets its own column in the slide list, holding a colour square:
+# nothing for the default tier, orange for a concern, red for a failure
+QC_TIER_COLOURS = (None, "#fb8c00", "#d32f2f")
+QC_ICON_SIZE = 11
 
-# bad tissue also strikes the row through, so unusable slides read as crossed
+# slide-list columns: import glyph, ROI count, manual-annotation tick, name,
+# then one per QC axis. The glyphs get columns of their own so the names line up
+COL_STATUS, COL_ROIS, COL_MANUAL, COL_NAME = 0, 1, 2, 3
+COL_QC = {key: COL_NAME + 1 + i for i, (key, _, _) in enumerate(prj.QC_AXES)}
+# after the QC squares: the slide has a QC comment, whatever its QC verdicts
+COL_COMMENT = COL_NAME + 1 + len(prj.QC_AXES)
+LIST_HEADERS = ("", "", "", "Slide name", "Quality", "NEUSEG", "Conf.", "")
+COMMENT_GLYPH = "\U0001F4AC"
+COMMENT_COLOUR = "#6d4c41"
+
+# manual ROI annotations are a read-only reference: a dashed yellow line on a
+# thin dark outline, which stays visible on white glass, on DAB and over the
+# mask, and reads as different from the red ROIs you draw yourself
+MANUAL_COLOUR = "#ffd600"
+MANUAL_OUTLINE = "#212121"
+MANUAL_WIDTH = 2
+# the slide list's mark for a manual file: (text, colour, tooltip line). A
+# green tick only when something is drawn; a file that only flags the slide
+# as reviewed-with-nothing-to-annotate reads NA instead
+# a manual line is hovered when the cursor is this close to it, in screen
+# pixels, so it is as easy to hit at any zoom
+MANUAL_HOVER_PX = 6
+
+MANUAL_GLYPH_COLOUR = "#2e7d32"
+MANUAL_FLAG_COLOUR = "#757575"
+MANUAL_MARKS = {
+    ap.STATE_DRAWN: ("\u2713", MANUAL_GLYPH_COLOUR, "Has a manual annotation"),
+    ap.STATE_FLAGGED: ("NA", MANUAL_FLAG_COLOUR,
+                       "Manual annotation holds only NA flags: "
+                       "reviewed, nothing to annotate"),
+    ap.STATE_EMPTY: ("\u2205", MANUAL_FLAG_COLOUR,
+                     "Manual annotation file has no objects"),
+    ap.STATE_UNREADABLE: ("!", "#d32f2f",
+                          "Manual annotation file could not be read"),
+}
+MANUAL_BUTTON_STYLE = (
+    "QPushButton { background-color: %s; color: %s; font-weight: bold;"
+    " padding: 3px 12px; border: 1px solid %s; border-radius: 4px; }"
+    "QPushButton:hover { background-color: #ffea00; }"
+    "QPushButton:disabled { background-color: #eeeeee; color: #9e9e9e;"
+    " border-color: #bdbdbd; }" % (MANUAL_COLOUR, MANUAL_OUTLINE, MANUAL_OUTLINE))
+
+# bad tissue also strikes the name through, so unusable slides read as crossed
 # off at a glance. Qt draws a font strikeout in the text colour, which is why
 # the name goes red with it.
 QC_BAD_TISSUE_COLOUR = "#d32f2f"
 
-# the slide list can be grouped by QC verdict; groups appear in this order,
-# with unflagged slides first. "" is the empty status.
-QC_GROUPS = (("", "Normal"),) + tuple((s, s) for s in prj.QC_STATUSES)
-ORDER_PROJECT, ORDER_QC = "Project order", "Group by QC"
-QC_ICON_SIZE = 11
+# the slide list can be grouped by any one QC axis; groups follow the tiers
+ORDER_PROJECT = "Project order"
+ORDER_GROUPS = {f"Group by {title}": key for key, title, _ in prj.QC_AXES}
 
-# second chip slot: this slide has ratings recorded elsewhere
-RATED_COLOUR = "#1e88e5"
-
-# the one-line tally above the slide list: glyph, colour, and what it counts.
-# problems first, then progress
-SUMMARY_PARTS = (("no_log",  "\u26a0", None,         "no _log.pkl"),
-                 ("missing", "\u2717", None,         "archive not found"),
-                 ("minor",   "\u25a0", "#c8a200",    "QC: minor errors"),
-                 ("fail",    "\u25a0", "#d32f2f",    "QC: fail"),
-                 ("bad",     "\u2298", "#d32f2f",    "QC: bad tissue"),
-                 ("rated",   "\u25a0", RATED_COLOUR, "has ratings"))
+# the one-line tally above the slide list, in sections: import problems, each
+# QC axis in panel order (concern before failure), then comments. Entries are
+# (glyph, colour, word); a section shows only if one of its counts is nonzero
+SUMMARY_IMPORT = ((prj.STATUS_NO_LOG,  "\u26a0", "no _log.pkl"),
+                  (prj.STATUS_MISSING, "\u2717", "archive not found"))
+SUMMARY_QC = (("quality",    "Quality", (("\u25a0", "usable"), ("\u2298", "bad"))),
+              ("neuseg",     "NEUSEG",  (("\u25a0", "minor"),  ("\u25a0", "fail"))),
+              ("confidence", "Conf",    (("\u25a0", "medium"), ("\u25a0", "low"))))
 
 # ROI names the app generated itself. Only these are renumbered on delete -
 # anything hand-typed is left as the user wrote it.
@@ -226,52 +291,103 @@ GMM_COLORMAP = LinearSegmentedColormap.from_list(
 # keyPressEvent
 SHORTCUT_LEGEND = ("A / W  annotate \u00b7 ESC  cancel \u00b7 H  heatmap \u00b7 "
                    "D / S  density / size \u00b7 M  mask \u00b7 C  contours \u00b7 "
-                   "B  brush \u00b7 "
+                   "B  brush \u00b7 R  manual ROIs \u00b7 Q  QC \u00b7 "
                    "< >  slide  ")
 
 
-@functools.lru_cache(maxsize=16)
-def row_icon(qc_colour, rated):
-    """Up to two squares in fixed slots, so they line up down the column.
+def thumbnail_microns_per_pixel(log_path):
+    """Microns per thumbnail pixel, from a slide's _log.pkl, or None.
 
-    Slot one is the QC verdict, slot two the ratings marker; either may be
-    empty. Cached, since every row asks for one of a handful of combinations.
+    The thumbnail is saved at the slide's thumbnail level, so this is the
+    scanner's mpp times that level's downsample. Slides differ - some
+    thumbnails are 8x, some 16x - so it is read per slide, never assumed.
     """
-    step = QC_ICON_SIZE + 3
-    pixmap = QPixmap(2 * step, QC_ICON_SIZE)
-    pixmap.fill(Qt.transparent)
+    if not log_path or not os.path.exists(log_path):
+        return None
+    try:
+        with open(log_path, "rb") as fp:
+            data = pickle.load(fp)
+        return float(data["mpp"]) * float(data["ds"][data["thumbnail_level"]])
+    except Exception:
+        return None
 
-    qp = QPainter(pixmap)
-    qp.setPen(QPen(QColor("#6b6b6b"), 1))
-    for slot, colour in ((0, qc_colour), (1, RATED_COLOUR if rated else None)):
-        if colour:
-            qp.setBrush(QColor(colour))
-            qp.drawRect(slot * step + 1, 1, QC_ICON_SIZE - 3, QC_ICON_SIZE - 3)
-    qp.end()
+
+def nearest_part(parts, p, tolerance):
+    """The part whose outline passes closest to p, if within tolerance.
+
+    Measured to the line itself rather than tested for inside, since manual
+    boxes overlap and many parts are open lines with no inside at all.
+    """
+    best, best_d = None, tolerance
+    p = np.asarray(p, dtype=float)
+    for part in parts:
+        for ring in part.rings:
+            if len(ring) == 1:
+                d = np.hypot(*(ring[0] - p))
+            else:
+                a, b = ring[:-1], ring[1:]
+                ab = b - a
+                length2 = np.einsum("ij,ij->i", ab, ab)
+                t = np.clip(np.einsum("ij,ij->i", p - a, ab)
+                            / np.where(length2 == 0, 1, length2), 0, 1)
+                d = np.hypot(*(a + t[:, None] * ab - p).T).min()
+            if d <= best_d:
+                best, best_d = part, d
+    return best
+
+
+def manual_state(path):
+    """The state of a slide's manual file, or None if it has none.
+
+    Reading the file is cheap but the list asks on every refresh, so the
+    answer is kept until the file itself changes.
+    """
+    if path is None:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return _manual_state(path, stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=4096)
+def _manual_state(path, mtime, size):
+    return ap.file_state(path)
+
+
+@functools.lru_cache(maxsize=8)
+def chip_icon(colour):
+    """One small square, or an empty one of the same size.
+
+    The blank keeps the space reserved, so a row without a chip does not
+    shift its text out of line with the rows that have one. Cached, since
+    there are only a handful of colours.
+    """
+    pixmap = QPixmap(QC_ICON_SIZE, QC_ICON_SIZE)
+    pixmap.fill(Qt.transparent)
+    if colour:
+        qp = QPainter(pixmap)
+        qp.setPen(QPen(QColor("#6b6b6b"), 1))
+        qp.setBrush(QColor(colour))
+        qp.drawRect(1, 1, QC_ICON_SIZE - 3, QC_ICON_SIZE - 3)
+        qp.end()
     return QIcon(pixmap)
 
 
-def entry_row(entry, n_annotations, qc=prj.QC_EMPTY, rated=False):
-    """Text, QC chip and tooltip for one row of the slide list.
-
-    The three signals stay on separate channels so none hides another: import
-    state and annotation count are glyphs in the text, the QC verdict is a
-    colour chip in the icon column, and the text itself is never recoloured.
-    """
-    glyph, tip = ENTRY_STATUS_DISPLAY[entry.status]
-    mark = f"{ANNOTATED_GLYPH}{n_annotations}" if n_annotations else ""
-    done = f"{n_annotations} ROI(s) saved" if n_annotations else "no ROIs yet"
-
-    colour = QC_DISPLAY.get(qc["status"])
-    if qc["status"]:
-        tip = f"QC: {qc['status']}\n{tip}"
-    if rated:
-        tip = f"Has ratings\n{tip}"
-
-    return (f"{glyph} {mark:<3s} {entry.name}",
-            row_icon(colour, rated) if (colour or rated) else QIcon(),
-            f"{tip}\n{done}\n{entry.npz_path}",
-            qc["status"] == "Bad tissue")
+def entry_tooltip(entry, n_annotations, qc=prj.QC_EMPTY, manual=None):
+    """Everything known about one slide, shown on hovering any of its cells."""
+    _, status = ENTRY_STATUS_DISPLAY[entry.status]
+    lines = [f"{title}: {qc[key]}" for key, title, _ in prj.QC_AXES
+             if prj.qc_tier(qc, key)]
+    if manual:
+        lines.append(MANUAL_MARKS[manual][2])
+    if qc.get("comments"):
+        lines.append(f"Comments: {qc['comments']}")
+    lines += [status,
+              f"{n_annotations} ROI(s) saved" if n_annotations else "no ROIs yet",
+              entry.npz_path]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -420,6 +536,9 @@ class Annotation:
 class Canvas(QLabel):
     """The slide image plus the annotation overlay drawn on top of it."""
 
+    # after every paint, so the rotation dial can follow the scale bar
+    painted = Signal()
+
     def __init__(self, mask):
         super().__init__()
         self.point = None           # cursor position in image coordinates
@@ -434,9 +553,70 @@ class Canvas(QLabel):
         self.highlight = None       # set from the GMM window's hover
         self.is_annotating = False  # picks the cursor shape
         self.heatmap_legend = None  # (title, low, high) while the heatmap is on
+        # microns per thumbnail pixel, from the slide's log; approximate when
+        # the log is missing and the usual 16x thumbnail is assumed
+        self.microns_per_pixel = None
+        self.microns_approximate = False
         self.selected = set()       # indices highlighted from the ROI list
         self.brush_radius = None    # brush size in image pixels, None when it is off
         self.brush_gm = True        # which side the brush paints, for its colour
+        self.manual_parts = []      # manual annotation parts to draw, thumbnail px
+        self.show_manual = True
+        self.manual_hover = None    # the part under the cursor, and where it is
+        self.hover_pos = None
+        # degrees clockwise the slide is shown at. A view setting only:
+        # everything is still drawn in image coordinates, through the
+        # transform below, so ROIs, masks and files never move
+        self.rotation = 0.0
+        self.image_size = (0, 0)    # the zoomed image before it is turned
+        self.slide_pixmap = None
+        self.scale_bar_box = None   # where the scale bar was last drawn
+
+    @staticmethod
+    def rotated_size(w, h, degrees):
+        """The bounding box of a w x h rectangle turned by degrees."""
+        c, s = abs(math.cos(math.radians(degrees))), abs(math.sin(math.radians(degrees)))
+        return int(math.ceil(w * c + h * s - 1e-6)), int(math.ceil(w * s + h * c - 1e-6))
+
+    def set_slide_image(self, image):
+        """The zoomed, unturned slide to draw. It is turned as it is painted,
+        and only the part on screen is drawn, so turning costs no re-render."""
+        self.slide_pixmap = QPixmap.fromImage(image)
+        self.image_size = (image.width(), image.height())
+
+    def layout_size(self, viewport):
+        """How big the canvas should be inside a viewport of this size.
+
+        Never smaller than the viewport, so the legends always sit in its
+        corners and the slide is centred by the transform. Once turned, the
+        slide gets a square as wide as its diagonal, which holds it at every
+        angle: the canvas then keeps one size however far it is turned, so
+        nothing shifts or rescrolls while the dial is dragged.
+        """
+        w, h = self.image_size
+        if self.rotation:
+            w = h = int(math.ceil(math.hypot(w, h)))
+        return QSize(max(w, viewport.width()), max(h, viewport.height()))
+
+    def image_transform(self):
+        """Zoomed image pixels -> canvas pixels: the slide centred on the
+        canvas and turned about its own centre."""
+        w, h = self.image_size
+        cx, cy = self.width() / 2, self.height() / 2
+        if not self.rotation:
+            # whole pixels upright, so the slide is drawn sharp
+            return QTransform.fromTranslate(int(cx - w / 2), int(cy - h / 2))
+        t = QTransform()
+        t.translate(cx, cy)
+        t.rotate(self.rotation)
+        t.translate(-w / 2, -h / 2)
+        return t
+        w, h = self.image_size
+        bw, bh = self.rotated_size(w, h, self.rotation)
+        t.translate(bw / 2, bh / 2)
+        t.rotate(self.rotation)
+        t.translate(-w / 2, -h / 2)
+        return t
 
     def reset_annotations(self):
         self.annotations = []
@@ -536,7 +716,9 @@ class Canvas(QLabel):
 
         if a.is_gm:
             # one click is enough: the whole GM ROI is derived from the masks
-            half_width = self.gm_width // (2 * THUMBNAIL_DOWNSAMPLE * MICRONS_PER_PIXEL)
+            # the width is in microns; this slide's own scale turns it into
+            # thumbnail pixels, the same scale the scale bar is drawn with
+            half_width = self.gm_width // (2 * self.microns_per_pixel)
             csf_poly, csf0, csf1, wm_poly, wm0, wm1 = self.get_roi(
                 self.mask, (self.point.x(), self.point.y()), l=half_width)
 
@@ -590,6 +772,84 @@ class Canvas(QLabel):
                         centre.y() - 0.71 * radius - 6, colour)
         qp.restore()
 
+    def draw_manual_annotations(self, qp):
+        """The slide's manual annotations: every shape in the file, as is.
+
+        Drawn twice, a wide dark stroke then the dashed yellow one on top, so
+        the line has an outline on any background. Closed shapes are outlines
+        and open ones polylines; neither is filled, so the tissue shows through.
+        """
+        if not self.show_manual or not self.manual_parts:
+            return
+        qp.save()
+        qp.setBrush(Qt.NoBrush)
+        shapes = []
+        for part in self.manual_parts:
+            for ring in part.rings:
+                polygon = QPolygonF([QPointF(x * self.scale_factor, y * self.scale_factor)
+                                     for x, y in ring])
+                shapes.append((polygon, part.closed, len(ring) == 1))
+
+        outline = QPen(QColor(MANUAL_OUTLINE), MANUAL_WIDTH + 2)
+        dashed = QPen(QColor(MANUAL_COLOUR), MANUAL_WIDTH, Qt.DashLine)
+        for pen in (outline, dashed):
+            pen.setCapStyle(Qt.FlatCap)
+            qp.setPen(pen)
+            for polygon, closed, single in shapes:
+                if single:
+                    qp.drawEllipse(polygon[0], 3, 3)
+                elif closed:
+                    qp.drawPolygon(polygon)
+                else:
+                    qp.drawPolyline(polygon)
+
+        # the hovered part: solid and wider, so it stands out from its
+        # neighbours where boxes overlap
+        hovered = [(poly, closed, single) for (poly, closed, single), part
+                   in zip(shapes, (p for p in self.manual_parts for _ in p.rings))
+                   if part is self.manual_hover]
+        for pen in (QPen(QColor(MANUAL_OUTLINE), MANUAL_WIDTH + 4),
+                    QPen(QColor(MANUAL_COLOUR), MANUAL_WIDTH + 1)):
+            qp.setPen(pen)
+            for polygon, closed, single in hovered:
+                if single:
+                    qp.drawEllipse(polygon[0], 4, 4)
+                elif closed:
+                    qp.drawPolygon(polygon)
+                else:
+                    qp.drawPolyline(polygon)
+        qp.restore()
+
+    def draw_manual_label(self, qp):
+        """The hovered manual part's name and class, beside the cursor."""
+        part = self.manual_hover
+        if part is None or self.hover_pos is None or not self.show_manual:
+            return
+        text = part.name or "(no name)"
+        if part.class_name:
+            text += f"  \u00b7  {part.class_name}"
+
+        qp.save()
+        font = QFont(qp.font())
+        font.setBold(True)
+        qp.setFont(font)
+        metrics = QFontMetrics(font)
+        w, h = metrics.horizontalAdvance(text) + 14, metrics.height() + 8
+        # below right of the cursor, flipped back inside the visible area
+        view = self.visibleRegion().boundingRect()
+        x, y = self.hover_pos.x() + 16, self.hover_pos.y() + 16
+        if x + w > view.right():
+            x = self.hover_pos.x() - 16 - w
+        if y + h > view.bottom():
+            y = self.hover_pos.y() - 16 - h
+        box = QRect(int(x), int(y), int(w), int(h))
+        qp.setPen(QPen(QColor(MANUAL_OUTLINE), 1))
+        qp.setBrush(QColor(MANUAL_COLOUR))
+        qp.drawRoundedRect(box, 4, 4)
+        qp.setPen(QColor(MANUAL_OUTLINE))
+        qp.drawText(box, Qt.AlignCenter, text)
+        qp.restore()
+
     def draw_line(self, qp, p0, p1):
         if p0 is None or p1 is None:
             return
@@ -631,8 +891,13 @@ class Canvas(QLabel):
     def draw_text(self, qp, x, y, text):
         w = len(text) * self.radius
         h = self.radius
-        qp.drawText(QPoint((x - w // 2) * self.scale_factor,
-                           (y - h // 2) * self.scale_factor), text)
+        # placed through the rotation, but drawn upright so it stays readable
+        at = qp.transform().map(QPointF((x - w // 2) * self.scale_factor,
+                                        (y - h // 2) * self.scale_factor))
+        qp.save()
+        qp.resetTransform()
+        qp.drawText(at, text)
+        qp.restore()
 
     # -- annotation rendering -----------------------------------------------
 
@@ -725,6 +990,62 @@ class Canvas(QLabel):
                 self.draw_line(qp, a.wm2, self.point)
                 self.draw_line(qp, a.wm0, self.point)
 
+    def draw_scale_bar(self, qp):
+        """A round-number scale bar, bottom right of what is on screen.
+
+        Anchored to the visible part of the canvas like the heatmap legend, and
+        recomputed from the zoom on every paint, so it always reads true.
+        """
+        self.scale_bar_box = None
+        if not self.microns_per_pixel or self.scale_factor <= 0:
+            return
+        area = self.visibleRegion().boundingRect()
+        if area.isEmpty():
+            area = self.rect()
+
+        # microns covered by one screen pixel at this zoom
+        um_per_px = self.microns_per_pixel / self.scale_factor
+        target = SCALE_BAR_TARGET_PX * um_per_px
+        exponent = math.floor(math.log10(target))
+        length_um = max(m * 10 ** exponent for m in (1, 2, 5)
+                        if m * 10 ** exponent <= target)
+        length_px = int(round(length_um / um_per_px))
+
+        label = (f"{length_um / 1000:g} mm" if length_um >= 1000
+                 else f"{length_um:g} \u00b5m")
+        if self.microns_approximate:
+            label = "\u2248 " + label
+
+        font = qp.font()
+        font.setPointSize(9)
+        font.setBold(True)
+        metrics = QFontMetrics(font)
+        text_w = metrics.horizontalAdvance(label)
+
+        w = max(length_px, text_w) + 20
+        h = metrics.height() + SCALE_BAR_THICKNESS + 14
+        x = area.right() - w - LEGEND_PAD
+        y = area.bottom() - h - LEGEND_PAD
+        self.scale_bar_box = QRect(x, y, w, h)
+
+        qp.save()
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(QColor(255, 255, 255, 220))
+        qp.drawRoundedRect(x, y, w, h, 5, 5)
+
+        qp.setFont(font)
+        qp.setPen(QColor("#222222"))
+        qp.drawText(QRect(x, y + 4, w, metrics.height()),
+                    Qt.AlignmentFlag.AlignHCenter, label)
+
+        # the bar is centred under its label
+        bar_x = x + (w - length_px) // 2
+        bar_y = y + h - SCALE_BAR_THICKNESS - 6
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(QColor("#222222"))
+        qp.drawRect(bar_x, bar_y, length_px, SCALE_BAR_THICKNESS)
+        qp.restore()
+
     def draw_heatmap_legend(self, qp):
         """Name the channel on screen, with its colour ramp, top right.
 
@@ -771,9 +1092,18 @@ class Canvas(QLabel):
         qp.restore()
 
     def paintEvent(self, event):
-        super().paintEvent(event)
-
         qp = QPainter(self)
+        # everything up to the on-screen legends is in image coordinates
+        qp.setTransform(self.image_transform())
+        if self.slide_pixmap is not None:
+            if self.rotation:
+                qp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            qp.drawPixmap(0, 0, self.slide_pixmap)
+            qp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+
+        # under your own ROIs, which are the ones you are working on
+        self.draw_manual_annotations(qp)
+
         qp.setPen(QPen(Qt.green, self.radius))
         qp.setBrush(Qt.black)
 
@@ -798,8 +1128,14 @@ class Canvas(QLabel):
             self.draw_annotation(qp, a)
             self._draw_rubber_band(qp, a)
 
-        # last, so it sits above the slide and the annotations
+        # last, so they sit above the slide and the annotations. These are
+        # anchored to the screen, so they do not turn with the slide
+        qp.resetTransform()
         self.draw_heatmap_legend(qp)
+        self.draw_scale_bar(qp)
+        self.draw_manual_label(qp)
+        qp.end()
+        self.painted.emit()
 
 
 # ---------------------------------------------------------------------------
@@ -849,6 +1185,13 @@ class SlideAnnotator(QMainWindow):
         self.gmm_result = None
         self.gmm_window = None
         self.qc_window = None
+        self.manual_window = None
+        self.cursor_tracking = False    # whether the cursor marker follows the mouse
+        self.pan_from = None            # (start position, scroll values) while dragging
+        self.manual_result = None   # the current slide's parsed manual file
+        self.manual_error = None    # or why it could not be read
+        # set on a new project, so its first import offers manual annotations
+        self.offer_manual = False
 
         # slider position per (slide, channel), for this session only: the
         # window suits one slide's tissue, so it should not follow you to the
@@ -863,14 +1206,37 @@ class SlideAnnotator(QMainWindow):
         self.canvas = Canvas(self.segmentation_mask)
         self.canvas.setBackgroundRole(QPalette.ColorRole.Base)
         self.canvas.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.canvas.setScaledContents(True)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidget(self.canvas)
         self.scroll_area.setVisible(False)
-        self.scroll_area.setAlignment(
-            Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignHCenter)
+        # always shown, so the viewport never changes size under the slide -
+        # a bar coming and going would nudge the view mid-rotation
+        for policy in (self.scroll_area.setHorizontalScrollBarPolicy,
+                       self.scroll_area.setVerticalScrollBarPolicy):
+            policy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setCentralWidget(self.scroll_area)
+        # the canvas is sized to the viewport as well as the slide
+        self.scroll_area.viewport().installEventFilter(self)
+
+        # turns the view, from the corner of the slide; it floats over the
+        # scroll area so it stays put while the slide scrolls under it
+        self.rotation_dial = RotationDial(self.scroll_area)
+        self.rotation_dial.angle_changed.connect(self.set_view_rotation)
+        self.rotation_dial.hide()
+        self.canvas.painted.connect(self.place_rotation_dial)
+
+        # scrolling only repaints the strip that comes into view, which would
+        # smear the on-screen legend and scale bar; repaint them whole instead
+        for bar in (self.scroll_area.horizontalScrollBar(),
+                    self.scroll_area.verticalScrollBar()):
+            bar.valueChanged.connect(self.canvas.update)
+
+        # tracking on from the start, for hovering manual ROIs; and the open
+        # hand, since a left-drag pans until a mode takes the mouse
+        for widget in (self, self.canvas, self.scroll_area, self.scroll_area.viewport()):
+            widget.setMouseTracking(True)
+        self.scroll_area.viewport().setCursor(Qt.OpenHandCursor)
 
         self.setWindowTitle("SANA ROI Annotator")
 
@@ -949,15 +1315,18 @@ class SlideAnnotator(QMainWindow):
         """Show a modal error box. Used for every user-facing failure."""
         self.message_dialog("Error", text)
 
-    def info_dialog(self, text):
-        self.message_dialog("Import", text)
-
     # -- input modes --------------------------------------------------------
 
     def toggle_mouse_tracking(self, state):
-        self.setMouseTracking(state)
-        self.canvas.setMouseTracking(state)
-        self.scroll_area.setMouseTracking(state)
+        # moves without a button held only arrive with tracking on, and hovering
+        # a manual ROI needs them all the time; `state` now only decides whether
+        # the cursor marker follows the mouse
+        self.cursor_tracking = state
+        for widget in (self, self.canvas, self.scroll_area, self.scroll_area.viewport()):
+            widget.setMouseTracking(True)
+        # an open hand wherever a left-drag would pan the slide
+        self.scroll_area.viewport().setCursor(
+            Qt.ArrowCursor if state else Qt.OpenHandCursor)
         self.canvas.setFocus()
         self.canvas.point = None
         self.canvas.update()
@@ -985,6 +1354,10 @@ class SlideAnnotator(QMainWindow):
         reached keyPressEvent. Real text entry still wins - otherwise a comment
         could not contain an "a" - and other windows are left alone.
         """
+        if (event.type() == QEvent.Type.Resize
+                and obj is self.scroll_area.viewport()):
+            self.layout_canvas()
+
         # Ctrl (Cmd on macOS, which Qt maps onto ControlModifier) plus the wheel
         # zooms.  The filter is installed on the application, so the window has to be
         # checked: otherwise a wheel over another window would zoom this one.
@@ -992,8 +1365,18 @@ class SlideAnnotator(QMainWindow):
                 and event.modifiers() & Qt.ControlModifier
                 and isinstance(obj, QWidget) and obj.window() is self):
             return self.zoom_by_wheel(event)
+        # Alt (Option on macOS) plus the wheel turns the slide, over the slide only
+        if (event.type() == QEvent.Type.Wheel
+                and event.modifiers() & Qt.AltModifier
+                and isinstance(obj, QWidget) and obj.window() is self
+                and self.pointer_on_slide(event)):
+            return self.rotate_by_wheel(event)
 
-        if event.type() == QEvent.Type.KeyPress:
+        # the hotkeys are bare letters; with Ctrl / Cmd / Alt held the key
+        # belongs to a menu shortcut (Cmd+Q must quit, not open QC)
+        if (event.type() == QEvent.Type.KeyPress
+                and not event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier
+                                             | Qt.AltModifier)):
             focus = QApplication.focusWidget()
             if (focus is not None and focus.window() is self
                     and not isinstance(focus, QLineEdit)
@@ -1001,8 +1384,14 @@ class SlideAnnotator(QMainWindow):
                 return True
         return super().eventFilter(obj, event)
 
+    def closeEvent(self, event):
+        # an angle set in the last moment before quitting is still kept
+        self.save_rotation()
+        super().closeEvent(event)
+
     def keyPressEvent(self, event):
-        if not self.handle_shortcut(event.key()):
+        held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier | Qt.AltModifier)
+        if held or not self.handle_shortcut(event.key()):
             super().keyPressEvent(event)
 
     def handle_shortcut(self, key):
@@ -1016,6 +1405,8 @@ class SlideAnnotator(QMainWindow):
             Qt.Key_M: self.toggle_mask,
             Qt.Key_C: self.toggle_contours,
             Qt.Key_B: lambda: self.brush.set_active(not self.brush.active),
+            Qt.Key_Q: self.show_qc_window,
+            Qt.Key_R: self.toggle_manual,
             Qt.Key_D: lambda: self.select_feature(0),
             Qt.Key_S: lambda: self.select_feature(1),
             Qt.Key_Greater: self.load_next_slide,
@@ -1174,9 +1565,19 @@ class SlideAnnotator(QMainWindow):
         """
         return self.canvas.mapFromGlobal(event.globalPosition().toPoint())
 
+    def on_image(self, p):
+        """Whether an image point (unscaled) lies on the slide itself, not
+        in the corners a turned slide leaves empty."""
+        if self.source_frame is None:
+            return False
+        w, h = self.source_frame.size()[:2]
+        return 0 <= p[0] < w and 0 <= p[1] < h
+
     def event_to_image_coords(self, event):
-        """Map a mouse position into unscaled image coordinates."""
+        """Map a mouse position into unscaled, unrotated image coordinates."""
         p = self.canvas_point(event)
+        inverse, _ = self.canvas.image_transform().inverted()
+        p = inverse.map(QPointF(p))
         return np.array([p.x(), p.y()]) / self.scale_factor
 
     def set_cursor_point(self, p, idx=None, poly=None):
@@ -1203,9 +1604,53 @@ class SlideAnnotator(QMainWindow):
         h, w = self.gm_bool.shape
         return 0 <= y < h and 0 <= x < w and bool(self.gm_bool[y, x])
 
+    def pointer_on_slide(self, event):
+        """Whether the mouse is over the slide's viewport, not a panel."""
+        viewport = self.scroll_area.viewport()
+        return (self.scroll_area.isVisible() and viewport.rect().contains(
+            viewport.mapFromGlobal(event.globalPosition().toPoint())))
+
+    def update_manual_hover(self, event, p):
+        """Track which manual ROI is under the cursor, for its name label."""
+        canvas = self.canvas
+        part = None
+        if (canvas.show_manual and canvas.manual_parts and self.pan_from is None
+                and self.pointer_on_slide(event)):
+            part = nearest_part(canvas.manual_parts, p,
+                                MANUAL_HOVER_PX / self.scale_factor)
+        # the label follows the cursor, so redraw while over a part too
+        if part is not None or canvas.manual_hover is not None:
+            canvas.manual_hover = part
+            canvas.hover_pos = self.canvas_point(event)
+            canvas.update()
+
+    def start_pan(self, event):
+        bars = (self.scroll_area.horizontalScrollBar(),
+                self.scroll_area.verticalScrollBar())
+        self.pan_from = (event.globalPosition(), [b.value() for b in bars])
+        self.scroll_area.viewport().setCursor(Qt.ClosedHandCursor)
+        self.canvas.manual_hover = None
+        self.canvas.update()
+
+    def pan(self, event):
+        """Drag the slide: it moves with the mouse, as on a map."""
+        start, (x0, y0) = self.pan_from
+        delta = event.globalPosition() - start
+        self.scroll_area.horizontalScrollBar().setValue(int(x0 - delta.x()))
+        self.scroll_area.verticalScrollBar().setValue(int(y0 - delta.y()))
+
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
+        if self.pan_from is not None:
+            return self.pan(event)
+
         p = self.event_to_image_coords(event)
+        self.update_manual_hover(event, p)
+
+        # tracking is always on for the hover label; the rest follows the
+        # mouse only while annotating, brushing or showing the GMM plot
+        if not self.cursor_tracking and not event.buttons():
+            return
 
         if self.brush.move(p):
             return
@@ -1280,13 +1725,21 @@ class SlideAnnotator(QMainWindow):
 
     # TODO: add click/drag logic for 4 control points
     def mousePressEvent(self, event):
+        # the middle button always drags the slide, whatever mode is on
+        if event.button() == Qt.MiddleButton and self.pointer_on_slide(event):
+            return self.start_pan(event)
         if event.button() != Qt.LeftButton:
             return
 
-        # ignore clicks that land off the image - on a dock, or the grey margin
-        p = self.canvas_point(event)
-        if not (0 <= p.x() < self.canvas.width()
-                and 0 <= p.y() < self.canvas.height()):
+        # with nothing to place, a left-drag moves the slide - from the grey
+        # margin too, so it can be pulled back into view
+        if (not self.is_annotating and not self.brush.active
+                and self.pointer_on_slide(event)):
+            return self.start_pan(event)
+
+        # ignore clicks that land off the image - on a dock, the grey margin,
+        # or the empty corners around a turned slide
+        if not self.on_image(self.event_to_image_coords(event)):
             return
 
         # the brush owns the mouse while it is on, so a stroke cannot also drop an
@@ -1302,6 +1755,11 @@ class SlideAnnotator(QMainWindow):
 
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
+        if self.pan_from is not None:
+            self.pan_from = None
+            self.scroll_area.viewport().setCursor(
+                Qt.ArrowCursor if self.cursor_tracking else Qt.OpenHandCursor)
+            return
         if event.button() == Qt.LeftButton:
             self.brush.release()
 
@@ -1311,6 +1769,8 @@ class SlideAnnotator(QMainWindow):
         """Adopt a project and show its slides, loading the first one."""
         self.project = project
         self.refresh_project_panel()
+        # after the layout settles, so the dock's width is its real one
+        QTimer.singleShot(0, self.fit_project_panel)
 
         if not project.entries:
             # an empty project is perfectly valid - the user imports next
@@ -1346,7 +1806,7 @@ class SlideAnnotator(QMainWindow):
             self.update_navigation_toolbar()
 
     def change_slide_order(self):
-        """Switch the slide list between project order and QC groups."""
+        """Switch the slide list between project order and a QC axis's groups."""
         if self.project is not None:
             self.refresh_project_panel()
 
@@ -1399,9 +1859,11 @@ class SlideAnnotator(QMainWindow):
         # the brush holds its own copy of the masks, so it has to be told as well
         if getattr(self, "brush", None) is not None:
             self.brush.load_slide()
+        self.clear_manual_annotations()
         self.update_ui_actions(False)
 
     def load_slide(self, idx):
+        self.save_rotation()
         if idx < 0 or idx >= len(self.slide_names):
             return self.error_dialog("Slide index out of bounds")
 
@@ -1423,6 +1885,14 @@ class SlideAnnotator(QMainWindow):
 
             # a [WARNING] marker beside the archive flags a suspect segmentation,
             # which plot_curves draws in red instead of green
+            # the slide's resolution, for the scale bar and the GM width.
+            # Without a log the usual 16x thumbnail is assumed, and the scale
+            # bar marks itself approximate
+            mpp = thumbnail_microns_per_pixel(self.slide_entry.log_path)
+            self.canvas.microns_approximate = mpp is None
+            self.canvas.microns_per_pixel = (
+                mpp or THUMBNAIL_DOWNSAMPLE * MICRONS_PER_PIXEL)
+
             self.warn_user = os.path.exists(os.path.join(
                 os.path.dirname(self.slide_entry.npz_path),
                 f'[WARNING]_{self.slide_name}.png'))
@@ -1482,8 +1952,8 @@ class SlideAnnotator(QMainWindow):
             self.gmm_result = None
             self.last_gmm_pixel = None
             self.canvas.highlight = None
-            self.segmentation_dock.widget.show_gmm_button.setEnabled(False)
-            self.segmentation_dock.widget.status.setText("")
+            self.segmentation_window.widget.show_gmm_button.setEnabled(False)
+            self.segmentation_window.widget.status.setText("")
 
         except Exception as e:
             # TODO: save to a logging file/flag for re-annotation
@@ -1497,11 +1967,16 @@ class SlideAnnotator(QMainWindow):
             self.toggle_is_annotating()
         self.update_navigation_toolbar()
         self.select_slide_row(idx)
-        self.load_rated()
 
         # each slide keeps its own window per channel, so this restores what
         # was set here before, or opens at full range the first time
         self.apply_feature_window(self.overlay_dock.widget.feature_combo.currentIndex())
+
+        # the slide comes back turned the way it was left
+        self.canvas.rotation = self.project.get_rotation(self.slide_name)
+        if self.canvas.rotation > 180:
+            self.canvas.rotation -= 360
+        self.sync_rotation_controls()
 
         # kicks off the render chain: source -> overlaid -> plotted -> resized
         self.set_source_frame(self.slide_tb)
@@ -1509,6 +1984,7 @@ class SlideAnnotator(QMainWindow):
 
         if os.path.exists(self.annotation_path()):
             self.load_annotations(read_annotations(self.annotation_path()))
+        self.load_manual_annotations()
 
         # fit now, then again once Qt has laid out the dock and toolbar that
         # update_ui_actions just revealed, since those change the viewport
@@ -1563,10 +2039,23 @@ class SlideAnnotator(QMainWindow):
     def set_current_frame(self, frame):
         self.current_frame = frame
         self.current_image = self.frame_to_qimage(frame)
-        self.canvas.setPixmap(QPixmap.fromImage(self.current_image))
-        self.canvas.adjustSize()
+        self.render_canvas()
+
+    def render_canvas(self):
+        """Hand the zoomed frame to the canvas, which turns it as it paints."""
+        self.canvas.set_slide_image(self.current_image)
+        self.layout_canvas()
+        self.canvas.update()
+
+    def layout_canvas(self):
+        """Size the canvas to the slide and the viewport, whichever is bigger."""
+        size = self.canvas.layout_size(self.scroll_area.viewport().size())
+        if size != self.canvas.size():
+            self.canvas.resize(size)
 
     def frame_to_qimage(self, frame):
+        """The frame as a QImage. It borrows the array's memory rather than
+        copying it, so the frame is kept alive on self while it is shown."""
         image_array = frame.img
         h, w = image_array.shape[:2]
         if frame.is_rgb():
@@ -1737,6 +2226,15 @@ class SlideAnnotator(QMainWindow):
         box = self.overlay_dock.widget.show_contours
         box.setChecked(not box.isChecked())
 
+    def toggle_manual(self):
+        box = self.overlay_dock.widget.show_manual
+        if box.isEnabled():
+            box.setChecked(not box.isChecked())
+
+    def set_manual_visible(self, visible):
+        self.canvas.show_manual = bool(visible)
+        self.canvas.update()
+
     def select_feature(self, channel):
         """Pick a heatmap channel by key, switching the heatmap on if it is off.
 
@@ -1892,14 +2390,117 @@ class SlideAnnotator(QMainWindow):
             return
 
         viewport = self.scroll_area.maximumViewportSize()
-        slide_w, slide_h = self.source_frame.size()[:2]
+        slide_w, slide_h = self.canvas.rotated_size(
+            *self.source_frame.size()[:2], self.canvas.rotation)
         if viewport.width() < 1 or viewport.height() < 1 or slide_w < 1 or slide_h < 1:
             return
 
         self.set_scale_factor(min(viewport.width() / slide_w,
                                   viewport.height() / slide_h))
+        # the slide sits at the canvas centre, so centring the scroll shows it
+        for bar in (self.scroll_area.horizontalScrollBar(),
+                    self.scroll_area.verticalScrollBar()):
+            bar.setValue((bar.minimum() + bar.maximum()) // 2)
         self.zoom_in_action.setEnabled(True)
         self.zoom_out_action.setEnabled(True)
+
+    def rotate_view(self, degrees):
+        """Turn the slide on screen by degrees clockwise (negative for
+        anticlockwise), or back upright with None."""
+        self.set_view_rotation(0.0 if degrees is None
+                               else self.canvas.rotation + degrees)
+
+    def set_view_rotation(self, degrees):
+        """Show the slide turned to an angle, keeping the middle of the view
+        on the same spot of tissue.
+
+        Only the view turns: the overlays are drawn through the same rotation
+        and clicks are mapped back through it, so ROIs, the brush and every
+        saved file stay in the slide's own coordinates. The angle is
+        remembered per slide in the project, shortly after it stops changing.
+        """
+        if self.source_frame is None:
+            return
+        # kept in (-180, 180], which is what the slider shows
+        degrees = round(float(degrees), 2) % 360
+        if degrees > 180:
+            degrees -= 360
+        if degrees == self.canvas.rotation:
+            return self.sync_rotation_controls()
+
+        # the image point under the middle of the viewport. Kept, unrounded,
+        # for as long as the turning goes on uninterrupted: measuring it again
+        # from the whole-pixel scroll each step would let it creep. Any scroll
+        # or zoom in between moves the scroll bars, and it is measured afresh
+        viewport = self.scroll_area.viewport()
+        bars = (self.scroll_area.horizontalScrollBar(),
+                self.scroll_area.verticalScrollBar())
+        scroll = (tuple(b.value() for b in bars), self.scale_factor)
+        if self.rotation_anchor is not None and self.rotation_anchor[0] == scroll:
+            anchor = self.rotation_anchor[1]
+        else:
+            middle = QPointF(viewport.rect().center()) + QPointF(0.5, 0.5)
+            middle = QPointF(self.canvas.mapFrom(viewport, QPoint(0, 0))) + middle
+            inverse, _ = self.canvas.image_transform().inverted()
+            anchor = inverse.map(middle)
+
+        self.canvas.rotation = degrees
+        self.layout_canvas()
+        self.canvas.update()
+
+        # scroll so that point is back in the middle
+        target = self.canvas.image_transform().map(anchor)
+        bars[0].setValue(round(target.x() - viewport.width() / 2 - 0.5))
+        bars[1].setValue(round(target.y() - viewport.height() / 2 - 0.5))
+        self.rotation_anchor = ((tuple(b.value() for b in bars), self.scale_factor),
+                                anchor)
+
+        self.sync_rotation_controls()
+        # tied to this slide now, so a switch before the timer fires cannot
+        # write the angle onto the next one
+        self.pending_rotation = (self.project, self.slide_name, degrees)
+        self.rotation_save_timer.start()
+
+    def save_rotation(self):
+        """Write the last angle set to the project, if one is waiting."""
+        self.rotation_save_timer.stop()
+        pending, self.pending_rotation = self.pending_rotation, None
+        if pending is not None:
+            project, name, degrees = pending
+            if project is not None and name:
+                project.set_rotation(name, degrees)
+
+    def sync_rotation_controls(self):
+        """Show the current angle on the dial."""
+        self.rotation_dial.set_angle(self.canvas.rotation)
+
+    def place_rotation_dial(self):
+        """Keep the dial in the bottom-right corner of the view, just above
+        the scale bar, wherever zoom, scrolling or resizing have put that."""
+        dial, canvas = self.rotation_dial, self.canvas
+        box = canvas.scale_bar_box
+        if box is not None:
+            right, bottom = box.right(), box.top() - DIAL_GAP
+        else:
+            area = canvas.visibleRegion().boundingRect()
+            if area.isEmpty():
+                return
+            right, bottom = area.right() - LEGEND_PAD, area.bottom() - LEGEND_PAD
+        at = canvas.mapTo(self.scroll_area,
+                          QPoint(right - dial.width() + 1, bottom - dial.height() + 1))
+        if at != dial.pos():
+            dial.move(at)
+        if not dial.isVisible():
+            dial.show()
+        dial.raise_()
+
+    def rotate_by_wheel(self, event):
+        """Alt / Option + wheel turns the slide, smoothly on a trackpad."""
+        # some platforms report an Alt-modified wheel as horizontal
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta:
+            self.rotate_view(delta / WHEEL_NOTCH * ROTATE_DEGREES_PER_NOTCH)
+        return True
 
     # -- docks, toolbar, menus ----------------------------------------------
 
@@ -1913,20 +2514,39 @@ class SlideAnnotator(QMainWindow):
 
         # top to bottom in the order the work is done: annotate, adjust what
         # you can see, recompute, then record a verdict
-        self.annotation_dock = self.add_dock("1 - Annotate", AnnotationWidget)
-        self.overlay_dock = self.add_dock("2 - Display", OverlayWidget)
-        self.segmentation_dock = self.add_dock("3 - Segmentation", SegmentationWidget)
-        self.brush_dock = self.add_dock("4 - Brush", BrushWidget)
+        self.annotation_dock = self.add_dock("Annotate", AnnotationWidget)
+        self.overlay_dock = self.add_dock("Display", OverlayWidget)
+        self.brush_dock = self.add_dock("Brush", BrushWidget)
+        # re-running NEUSEG is rare, so it keeps out of the stack and opens in
+        # a window of its own when asked for
+        self.segmentation_window = SegmentationWindow(self)
         self.brush = BrushController(self)
+
+        self.right_docks = (self.annotation_dock, self.overlay_dock,
+                            self.brush_dock)
+
+        # either side can be tucked away for more canvas. A collapsed side
+        # leaves a slim strip at that edge whose button brings it back
+        self.collapsed = {Qt.DockWidgetArea.LeftDockWidgetArea: False,
+                          Qt.DockWidgetArea.RightDockWidgetArea: False}
+        self.edge_strips = {
+            Qt.DockWidgetArea.LeftDockWidgetArea: self.edge_strip(
+                Qt.LeftToolBarArea, "\u00bb", "Show the Project panel (Ctrl+[)",
+                Qt.DockWidgetArea.LeftDockWidgetArea),
+            Qt.DockWidgetArea.RightDockWidgetArea: self.edge_strip(
+                Qt.RightToolBarArea, "\u00ab", "Show the tool panels (Ctrl+])",
+                Qt.DockWidgetArea.RightDockWidgetArea),
+        }
+        self.slide_loaded = False
 
         # stack them rather than letting Qt tab them together
         for above, below in ((self.annotation_dock, self.overlay_dock),
-                             (self.overlay_dock, self.segmentation_dock),
-                             (self.segmentation_dock, self.brush_dock)):
+                             (self.overlay_dock, self.brush_dock)):
             self.splitDockWidget(above, below, Qt.Vertical)
 
         panel = self.project_dock.widget
         panel.add_button.pressed.connect(self.add_slides)
+        panel.add_manual_button.pressed.connect(self.add_manual_annotations)
         panel.delete_button.pressed.connect(self.delete_selected_slides)
         panel.slide_list.itemSelectionChanged.connect(self.update_delete_button)
         panel.change_user_button.pressed.connect(self.change_user)
@@ -1941,6 +2561,7 @@ class SlideAnnotator(QMainWindow):
         overlays.heatmap_alpha.slider.valueChanged.connect(self.overlay_features)
         overlays.show_contours.stateChanged.connect(self.plot_curves)
         overlays.show_mask.stateChanged.connect(self.overlay_features)
+        overlays.show_manual.toggled.connect(self.set_manual_visible)
         overlays.mask_alpha.slider.valueChanged.connect(self.overlay_features)
 
         annotation = self.annotation_dock.widget
@@ -1950,12 +2571,18 @@ class SlideAnnotator(QMainWindow):
         annotation.roi_list.itemSelectionChanged.connect(self.select_rois)
         annotation.delete_roi_button.pressed.connect(self.delete_selected_rois)
 
-        segmentation = self.segmentation_dock.widget
+        segmentation = self.segmentation_window.widget
         segmentation.run_button.pressed.connect(self.run_neuseg)
         segmentation.show_gmm_button.pressed.connect(self.show_gmm_window)
 
     def add_dock(self, name, widget_class, area=Qt.DockWidgetArea.RightDockWidgetArea):
-        dock = DockWidget(name, widget_class)
+        if area == Qt.DockWidgetArea.LeftDockWidgetArea:
+            arrow, tip = "\u00ab", "Hide the Project panel (Ctrl+[)"
+        else:
+            arrow, tip = "\u00bb", "Hide the tool panels (Ctrl+])"
+        dock = DockWidget(name, widget_class, arrow, tip)
+        dock.collapse_requested.connect(
+            lambda: self.set_side_collapsed(area, True))
         dock.hide()
         dock.setAllowedAreas(area)
         self.addDockWidget(area, dock)
@@ -1981,10 +2608,33 @@ class SlideAnnotator(QMainWindow):
         self.next_button.pressed.connect(self.load_next_slide)
         self.navigation_toolbar.addWidget(self.next_button)
 
+        self.pending_rotation = None
+        self.rotation_anchor = None     # see set_view_rotation
+        self.rotation_save_timer = QTimer(self)
+        self.rotation_save_timer.setSingleShot(True)
+        self.rotation_save_timer.setInterval(ROTATION_SAVE_DELAY_MS)
+        self.rotation_save_timer.timeout.connect(self.save_rotation)
+
+        # styled like the lines it describes; enabled only when this slide
+        # has a manual annotation
+        self.manual_button = QPushButton("Manual ROIs")
+        self.manual_button.setToolTip(
+            "What was read from this slide's manual annotation file")
+        self.manual_button.setStyleSheet(MANUAL_BUTTON_STYLE)
+        self.manual_button.setEnabled(False)
+        self.manual_button.pressed.connect(self.show_manual_window)
+        self.navigation_toolbar.addWidget(self.manual_button)
+
         # an expanding spacer pushes everything below to the far right
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.navigation_toolbar.addWidget(spacer)
+
+        self.segmentation_button = QPushButton("Segmentation...")
+        self.segmentation_button.setToolTip(
+            "Re-run NEUSEG and inspect its GMM, in a separate window (Ctrl+Shift+G)")
+        self.segmentation_button.pressed.connect(self.show_segmentation_window)
+        self.navigation_toolbar.addWidget(self.segmentation_button)
 
         # accented, because it is the one toolbar control that writes anything
         self.qc_button = QPushButton("QC Check")
@@ -1996,9 +2646,6 @@ class SlideAnnotator(QMainWindow):
             "QPushButton:disabled { background-color: #b0b0b0; }" % RANGE_SLIDER_COLOUR)
         self.navigation_toolbar.addWidget(self.qc_button)
 
-        self.has_ratings = QCheckBox("Has Ratings")
-        self.has_ratings.stateChanged.connect(self.save_rated)
-        self.navigation_toolbar.addWidget(self.has_ratings)
 
         self.contour_legend = QLabel("   " + CONTOUR_LEGEND)
         self.navigation_toolbar.addWidget(self.contour_legend)
@@ -2024,9 +2671,18 @@ class SlideAnnotator(QMainWindow):
         self.new_project_action = QAction("New Project...", self, shortcut="Ctrl+N", triggered=self.action_new_project)
         self.open_project_action = QAction("Open Project...", self, shortcut="Ctrl+O", triggered=self.action_open_project)
         self.add_slides_action = QAction("Add Slides...", self, shortcut="Ctrl+I", triggered=self.add_slides)
+        self.add_manual_action = QAction("Add Manual Annotations...", self, shortcut="Ctrl+Shift+I", triggered=self.add_manual_annotations)
         self.previous_slide_action = QAction("Open Previous Slide", self, shortcut="Ctrl+<", triggered=self.load_previous_slide, enabled=False)
         self.next_slide_action = QAction("Open Next Slide", self, shortcut="Ctrl+>", triggered=self.load_next_slide, enabled=False)
         self.exit_action = QAction("Exit", self, shortcut="Ctrl+Q", triggered=self.close)
+        self.show_left_action = QAction(
+            "Show Project Panel", self, shortcut="Ctrl+[", checkable=True,
+            triggered=lambda: self.toggle_side(Qt.DockWidgetArea.LeftDockWidgetArea))
+        self.show_right_action = QAction(
+            "Show Tool Panels", self, shortcut="Ctrl+]", checkable=True,
+            triggered=lambda: self.toggle_side(Qt.DockWidgetArea.RightDockWidgetArea))
+        for action in (self.show_left_action, self.show_right_action):
+            action.setChecked(True)
         self.reset_action = QAction("Reset Annotations", self, shortcut="Ctrl+R", triggered=self.reset_annotations, enabled=False)
         # Ctrl is Cmd on macOS.  A text field with focus still gets its own Cmd+Z, as
         # Qt lets the focused widget claim the shortcut first.
@@ -2036,6 +2692,10 @@ class SlideAnnotator(QMainWindow):
         self.zoom_out_action = QAction("Zoom Out (25%)", self, shortcut="Ctrl+-", enabled=False, triggered=self.zoom_out)
         self.reset_zoom_action = QAction("Reset Zoom", self, shortcut="Ctrl+0", enabled=False, triggered=self.reset_zoom)
         self.fit_action = QAction("Fit to Window", self, shortcut="Ctrl+F", enabled=False, triggered=self.fit_to_window)
+        self.rotate_fine_cw_action = QAction("Rotate 1\u00b0 Clockwise", self, shortcut="Ctrl+Alt+Shift+Right", enabled=False, triggered=lambda: self.rotate_view(1))
+        self.rotate_fine_ccw_action = QAction("Rotate 1\u00b0 Anticlockwise", self, shortcut="Ctrl+Alt+Shift+Left", enabled=False, triggered=lambda: self.rotate_view(-1))
+        self.rotate_reset_action = QAction("Reset Rotation", self, shortcut="Ctrl+Alt+0", enabled=False, triggered=lambda: self.rotate_view(None))
+        self.segmentation_action = QAction("Segmentation...", self, shortcut="Ctrl+Shift+G", enabled=False, triggered=self.show_segmentation_window)
         self.show_heatmap_action = QAction("Show Feature Heatmap", self, shortcut="Ctrl+1", enabled=False, checkable=True, triggered=self.toggle_feature_heatmap)
 
         # Qt maps Ctrl to Command on macOS. Both the bare and the shifted key
@@ -2049,6 +2709,7 @@ class SlideAnnotator(QMainWindow):
         self.file_menu.addAction(self.open_project_action)
         self.file_menu.addSeparator()
         self.file_menu.addAction(self.add_slides_action)
+        self.file_menu.addAction(self.add_manual_action)
         self.file_menu.addSeparator()
         self.file_menu.addAction(self.previous_slide_action)
         self.file_menu.addAction(self.next_slide_action)
@@ -2062,6 +2723,10 @@ class SlideAnnotator(QMainWindow):
         self.view_menu = QMenu("View", self)
         self.view_menu.addAction(self.show_heatmap_action)
         self.view_menu.addAction(self.overlay_dock.toggleViewAction())
+        self.view_menu.addAction(self.segmentation_action)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.show_left_action)
+        self.view_menu.addAction(self.show_right_action)
 
         self.window_menu = QMenu("Window", self)
         self.window_menu.addAction(self.zoom_in_action)
@@ -2069,6 +2734,10 @@ class SlideAnnotator(QMainWindow):
         self.window_menu.addAction(self.reset_zoom_action)
         self.window_menu.addSeparator()
         self.window_menu.addAction(self.fit_action)
+        self.window_menu.addSeparator()
+        self.window_menu.addAction(self.rotate_fine_cw_action)
+        self.window_menu.addAction(self.rotate_fine_ccw_action)
+        self.window_menu.addAction(self.rotate_reset_action)
 
         for menu in (self.file_menu, self.edit_menu, self.view_menu, self.window_menu):
             self.menuBar().addMenu(menu)
@@ -2078,16 +2747,102 @@ class SlideAnnotator(QMainWindow):
         self.scroll_area.setVisible(flag)
         for action in (self.zoom_in_action, self.zoom_out_action,
                        self.reset_zoom_action, self.fit_action,
+                       self.rotate_fine_cw_action, self.rotate_fine_ccw_action,
+                       self.rotate_reset_action, self.segmentation_action,
                        self.show_heatmap_action, self.reset_action):
             action.setEnabled(flag)
 
-        # the slide-dependent panels come and go with the slide; the project
-        # panel stays put
-        self.annotation_dock.setVisible(flag)
-        self.overlay_dock.setVisible(flag)
-        self.segmentation_dock.setVisible(flag)
-        self.brush_dock.setVisible(flag)
+        # the slide-dependent panels come and go with the slide, unless they
+        # have been tucked away; the project panel stays put
+        # with no slide the canvas is hidden and the project panel spans the
+        # window, so its width only means something once the canvas is back
+        appearing = flag and not self.slide_loaded
+        self.slide_loaded = flag
+        self.apply_side_visibility(Qt.DockWidgetArea.RightDockWidgetArea)
+        if appearing:
+            QTimer.singleShot(0, self.fit_project_panel)
+            QTimer.singleShot(0, self.fit_right_panels)
+        if not flag:
+            self.segmentation_window.hide()
         self.navigation_toolbar.setVisible(flag)
+
+    # -- collapsible side panels --------------------------------------------
+
+    def edge_strip(self, toolbar_area, arrow, tip, side):
+        """The slim bar left at a window edge while that side is collapsed."""
+        strip = QToolBar(tip)
+        strip.setMovable(False)
+        strip.setFloatable(False)
+        # kept out of the toolbar right-click menu, where hiding it would
+        # strand the panel with no way back but the menu bar
+        strip.toggleViewAction().setVisible(False)
+        action = QAction(arrow, self, toolTip=tip)
+        action.triggered.connect(lambda: self.set_side_collapsed(side, False))
+        strip.addAction(action)
+        strip.hide()
+        self.addToolBar(toolbar_area, strip)
+        return strip
+
+    def set_side_collapsed(self, side, collapsed):
+        """Tuck one side's panels away, or bring them back."""
+        self.collapsed[side] = collapsed
+        self.apply_side_visibility(side)
+        if side == Qt.DockWidgetArea.RightDockWidgetArea and not collapsed:
+            QTimer.singleShot(0, self.fit_right_panels)
+
+    def fit_right_panels(self):
+        """Share the right-hand column out by what each panel holds.
+
+        Each panel asks for its contents' height, so none is left half empty
+        while another scrolls. When the column is too short for all of them,
+        Qt shrinks them in proportion, and the tallest ones scroll.
+        """
+        docks = [d for d in self.right_docks if d.isVisible()]
+        if not docks:
+            return
+        wanted = [d.widget.sizeHint().height() + d.titleBarWidget().sizeHint().height()
+                  for d in docks]
+        self.resizeDocks(docks, wanted, Qt.Vertical)
+
+    def toggle_side(self, side):
+        self.set_side_collapsed(side, not self.collapsed[side])
+
+    def apply_side_visibility(self, side):
+        """Show a side's panels or its edge strip, never both.
+
+        The right-hand panels only exist while a slide is loaded, so with no
+        slide neither they nor their strip are shown.
+        """
+        left = side == Qt.DockWidgetArea.LeftDockWidgetArea
+        docks = (self.project_dock,) if left else self.right_docks
+        present = left or self.slide_loaded
+        for dock in docks:
+            dock.setVisible(present and not self.collapsed[side])
+        self.edge_strips[side].setVisible(present and self.collapsed[side])
+        action = self.show_left_action if left else self.show_right_action
+        action.setChecked(not self.collapsed[side])
+
+    def fit_project_panel(self):
+        """Widen the Project panel until every slide name shows in full.
+
+        Only ever widens, so a panel the user has made wider stays put, and it
+        stops at 30% of the window so the slide keeps most of the room;
+        longer names are cut short with an ellipsis instead.
+        """
+        if self.collapsed[Qt.DockWidgetArea.LeftDockWidgetArea]:
+            return
+        panel = self.project_dock.widget
+        tree = panel.slide_list
+        header = tree.header()
+        columns = sum(max(tree.sizeHintForColumn(c), header.sectionSizeHint(c))
+                      for c in range(tree.columnCount()))
+        margins = panel.layout.contentsMargins()
+        wanted = (columns + 2 * tree.frameWidth()
+                  + tree.verticalScrollBar().sizeHint().width()
+                  + margins.left() + margins.right() + 8)
+        wanted = min(wanted, int(0.3 * self.width()))
+        if wanted > self.project_dock.width():
+            self.resizeDocks([self.project_dock], [wanted], Qt.Horizontal)
 
     # -- actions ------------------------------------------------------------
 
@@ -2126,6 +2881,7 @@ class SlideAnnotator(QMainWindow):
             return None
 
         # the name is written into the manifest, so reopening never re-asks
+        self.offer_manual = True
         return prj.Project.create(path, user.strip())
 
     def open_project(self):
@@ -2206,21 +2962,6 @@ class SlideAnnotator(QMainWindow):
         self.refresh_roi_list()
         self.canvas.update()
 
-    # -- ratings ------------------------------------------------------------
-
-    def load_rated(self):
-        """Show this slide's flag without writing it straight back."""
-        self.has_ratings.blockSignals(True)
-        self.has_ratings.setChecked(self.project.is_rated(self.slide_name))
-        self.has_ratings.blockSignals(False)
-
-    def save_rated(self):
-        """Record the flag in the manifest and recolour the row."""
-        if self.project is None or self.slide_name is None:
-            return
-        self.project.set_rated(self.slide_name, self.has_ratings.isChecked())
-        self.refresh_slide_row()
-
     # -- quality control ----------------------------------------------------
 
     def show_qc_window(self):
@@ -2234,21 +2975,36 @@ class SlideAnnotator(QMainWindow):
 
         self.qc_window.set_state(self.slide_name,
                                  self.project.qc_record(self.slide_name))
+        self.qc_window.comments.setFocus()
         self.qc_window.show()
         self.qc_window.raise_()
 
     def save_qc(self):
-        """Record the verdict and rewrite the sheet, then recolour the row."""
-        if self.qc_window is None or self.project is None or self.slide_name is None:
+        """Record the panel's choices and rewrite the sheet, then redraw the row.
+
+        Saved against the slide the panel was opened for, which by now may not
+        be the one on screen: changing slide closes the panel after the switch.
+        """
+        if self.qc_window is None or self.project is None:
+            return
+        name = self.qc_window.slide_name
+        idx = next((i for i, e in enumerate(self.project.entries)
+                    if e.name == name), None)
+        if idx is None:
             return
 
-        self.project.set_qc(self.slide_name, self.qc_window.status(),
-                            self.qc_window.comments.text().strip())
-        if self.project_dock.widget.grouped:
+        record = self.qc_window.record()
+        if record == {**prj.QC_EMPTY, **self.project.qc_record(name)}:
+            return      # unchanged, so the sheet is left alone
+        self.project.set_qc(name, record)
+
+        panel = self.project_dock.widget
+        if panel.grouped:
             # the slide may have changed group, so the whole list is rebuilt
             self.refresh_project_panel()
         else:
-            self.refresh_slide_row()
+            panel.refresh_row(self.project, idx)
+            panel.update_summary(self.project)
 
     def refresh_slide_row(self):
         """Redraw just the current slide's row, with every signal it carries.
@@ -2258,18 +3014,14 @@ class SlideAnnotator(QMainWindow):
         """
         if self.project is None or self.slide_entry is None:
             return
-        self.project_dock.widget.set_row(
-            self.slide_idx, self.slide_entry,
-            self.project.annotation_count(self.slide_entry),
-            self.project.qc_record(self.slide_name),
-            self.project.is_rated(self.slide_name))
+        self.project_dock.widget.refresh_row(self.project, self.slide_idx)
         self.project_dock.widget.update_summary(self.project)
 
     # -- removing slides ----------------------------------------------------
 
     def update_delete_button(self):
         panel = self.project_dock.widget
-        panel.delete_button.setEnabled(bool(panel.slide_list.selectedIndexes()))
+        panel.delete_button.setEnabled(bool(panel.slide_list.selectedItems()))
 
     def delete_selected_slides(self):
         """Drop the selected slides, after confirming what will be removed."""
@@ -2313,18 +3065,111 @@ class SlideAnnotator(QMainWindow):
         if self.project is None:
             return self.error_dialog("Create or open a project first.")
 
+        # annotation files dropped on the list go to their own importer
+        manual = [p for p in paths if os.path.isfile(p) and ap.is_annotation_file(p)]
+        paths = [p for p in paths if p not in manual]
+        if manual and not paths:
+            return self.add_manual_annotations(manual)
+
         added, rejected = self.project.add_paths(paths)
         self.refresh_project_panel()
+        if added:
+            QTimer.singleShot(0, self.fit_project_panel)
 
         if rejected:
-            shown = "\n".join(f"{os.path.basename(p)}  -  {why}"
-                              for p, why in rejected[:10])
-            more = f"\n...and {len(rejected) - 10} more" if len(rejected) > 10 else ""
-            self.info_dialog(f"Skipped {len(rejected)} file(s):\n\n{shown}{more}")
+            ImportReportDialog(added, rejected, self).exec()
 
         # jump straight into the first slide if nothing was loaded yet
         if added and self.slide_name is None:
             self.load_slide(self.project.entries.index(added[0]))
+
+        # a new project's first slides: offer the manual annotations now,
+        # while the files are fresh in mind. Asked once per project
+        if manual or (added and self.offer_manual):
+            self.offer_manual = False
+            if manual or self.ask_add_manual(len(added)):
+                self.add_manual_annotations(manual)
+
+    def ask_add_manual(self, n_added):
+        return ManualOfferDialog(n_added, self).exec() == QDialog.Accepted
+
+    # -- manual annotations -------------------------------------------------
+
+    def add_manual_annotations(self, paths=None):
+        """Match annotation files to the project's slides and copy them in."""
+        if self.project is None:
+            return self.error_dialog("Create or open a project first.")
+        if not self.project.entries:
+            return self.error_dialog("Add slides first: manual annotations "
+                                     "are matched to the project's slides.")
+        dialog = ManualImportDialog(self.project, paths or [], self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        for name, source in dialog.chosen().items():
+            entry = next(e for e in self.project.entries if e.name == name)
+            try:
+                self.project.add_manual(entry, source)
+            except OSError as e:
+                self.error_dialog(f"Could not copy {os.path.basename(source)}...\n{e}")
+        self.refresh_project_panel()
+        QTimer.singleShot(0, self.fit_project_panel)
+        # the slide on screen may have just gained or changed its annotation
+        if self.slide_name is not None:
+            self.load_manual_annotations()
+
+    def load_manual_annotations(self):
+        """Read this slide's manual annotation, if it has one, and show it.
+
+        Shown again on every slide change, whatever R left it at last time.
+        """
+        # the window stays open across slides, showing the new one's file
+        self.clear_manual_annotations(close_window=False)
+        path = self.project.manual_path(self.slide_entry) if self.project else None
+        if path is None:
+            # a window left open from the last slide would describe the
+            # wrong file
+            if self.manual_window is not None:
+                self.manual_window.close()
+            self.canvas.update()
+            return
+        try:
+            self.manual_result = ap.parse_file(path, self.slide_entry.log_path)
+            self.canvas.manual_parts = self.manual_result.drawn
+        except (ap.AnnotationReadError, OSError) as e:
+            self.manual_error = str(e)
+
+        box = self.overlay_dock.widget.show_manual
+        box.setEnabled(True)
+        box.setChecked(True)
+        self.canvas.show_manual = True
+        self.manual_button.setEnabled(True)
+        if self.manual_window is not None and self.manual_window.isVisible():
+            self.show_manual_window()
+        self.canvas.update()
+
+    def clear_manual_annotations(self, close_window=True):
+        self.manual_result = self.manual_error = None
+        self.canvas.manual_parts = []
+        self.canvas.manual_hover = None
+        if getattr(self, "manual_button", None) is not None:
+            self.manual_button.setEnabled(False)
+            self.overlay_dock.widget.show_manual.setEnabled(False)
+        if close_window and self.manual_window is not None:
+            self.manual_window.close()
+
+    def show_manual_window(self):
+        if self.slide_entry is None or self.project is None:
+            return
+        path = self.project.manual_path(self.slide_entry)
+        if path is None:
+            return
+        if self.manual_window is None:
+            self.manual_window = ManualAnnotationWindow(self)
+        self.manual_window.set_state(
+            self.slide_name, path, self.project.manual_sources.get(self.slide_name),
+            self.manual_result, self.manual_error)
+        self.manual_window.show()
+        self.manual_window.raise_()
 
     def reset_annotations(self):
         self.canvas.reset_annotations()
@@ -2366,7 +3211,7 @@ class SlideAnnotator(QMainWindow):
         The pipeline reads its scaling parameters from the slide's _log.pkl, so
         a slide imported without one cannot be re-run.
         """
-        panel = self.segmentation_dock.widget
+        panel = self.segmentation_window.widget
         if self.slide_entry is None or self.features is None:
             return self.error_dialog("Load a slide first.")
         if not (self.slide_entry.log_path
@@ -2396,7 +3241,7 @@ class SlideAnnotator(QMainWindow):
 
     def on_neuseg_progress(self, percent, stage):
         """A real stage boundary: snap to it and re-anchor the interpolation."""
-        panel = self.segmentation_dock.widget
+        panel = self.segmentation_window.widget
         panel.progress.setValue(percent)
         panel.status.setText(stage)
 
@@ -2415,7 +3260,7 @@ class SlideAnnotator(QMainWindow):
         is inferred from elapsed time. It eases toward the next stage's start
         without reaching it, so a slow run never looks finished early.
         """
-        panel = self.segmentation_dock.widget
+        panel = self.segmentation_window.widget
         elapsed = time.time() - self.run_start
         expected = max(self.expected_run_seconds, 1.0)
 
@@ -2434,11 +3279,11 @@ class SlideAnnotator(QMainWindow):
 
     def stop_neuseg_progress(self):
         self.progress_timer.stop()
-        self.segmentation_dock.widget.progress.hide()
+        self.segmentation_window.widget.progress.hide()
 
     def on_neuseg_failed(self, message):
         self.stop_neuseg_progress()
-        panel = self.segmentation_dock.widget
+        panel = self.segmentation_window.widget
         panel.run_button.setEnabled(True)
         panel.status.setText("Failed")
         self.error_dialog(f"NEUSEG failed...\n{message}")
@@ -2454,7 +3299,7 @@ class SlideAnnotator(QMainWindow):
         self.expected_run_seconds = time.time() - self.run_start
         self.stop_neuseg_progress()
 
-        panel = self.segmentation_dock.widget
+        panel = self.segmentation_window.widget
         panel.run_button.setEnabled(True)
 
         # measured against the archive, never against the previous run
@@ -2488,6 +3333,10 @@ class SlideAnnotator(QMainWindow):
         self.show_gmm_window()
 
     # -- the GMM viewer -----------------------------------------------------
+
+    def show_segmentation_window(self):
+        if self.slide_loaded:
+            self.segmentation_window.open()
 
     def show_gmm_window(self):
         """Plot a sample of the tissue pixels the GMM was scored on."""
@@ -2568,14 +3417,85 @@ class SlideAnnotator(QMainWindow):
 # 4. Qt widgets
 # ---------------------------------------------------------------------------
 
-class SlideListWidget(QListWidget):
-    """The project's slide list, which also accepts files dropped onto it."""
+class CentredIconDelegate(QStyledItemDelegate):
+    """Draws a cell's icon centred, for the icon-only QC columns.
+
+    Qt places item icons at the left edge, which would leave the squares
+    hanging off to one side under their headers.
+    """
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        # a copy: PySide hands back the option's own icon, which clearing
+        # below would empty as well
+        icon = QIcon(opt.icon)
+        # the background and selection highlight, without the icon
+        opt.icon = QIcon()
+        opt.features &= ~QStyleOptionViewItem.ViewItemFeature.HasDecoration
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
+        if not icon.isNull():
+            icon.paint(painter, option.rect, Qt.AlignCenter)
+
+
+class SlideListWidget(QTreeWidget):
+    """The project's slide list, which also accepts files dropped onto it.
+
+    A flat tree - no nesting, just columns - addressed by row like a list, so
+    the window can treat it as one.
+    """
 
     paths_dropped = Signal(list)
+    currentRowChanged = Signal(int)
 
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True)
+        self.setRootIsDecorated(False)
+        self.setIndentation(0)
+        self.setUniformRowHeights(True)
+        self.setAllColumnsShowFocus(True)
+
+        self.setColumnCount(len(LIST_HEADERS))
+        self.setHeaderLabels(LIST_HEADERS)
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.setSectionsMovable(False)
+        for col in range(len(LIST_HEADERS)):
+            header.setSectionResizeMode(
+                col, QHeaderView.ResizeMode.Stretch if col == COL_NAME
+                else QHeaderView.ResizeMode.ResizeToContents)
+        self.headerItem().setToolTip(
+            COL_MANUAL, "Manual ROI annotation: \u2713 has ROIs, NA only flagged")
+        self.icon_delegate = CentredIconDelegate(self)
+        for key, title, _ in prj.QC_AXES:
+            self.setItemDelegateForColumn(COL_QC[key], self.icon_delegate)
+            self.headerItem().setToolTip(COL_QC[key], title)
+            self.headerItem().setTextAlignment(COL_QC[key], Qt.AlignCenter)
+        self.headerItem().setText(COL_COMMENT, COMMENT_GLYPH)
+        self.headerItem().setToolTip(COL_COMMENT, "Has a QC comment")
+        self.headerItem().setTextAlignment(COL_COMMENT, Qt.AlignCenter)
+
+        self.currentItemChanged.connect(
+            lambda item, _: self.currentRowChanged.emit(self.row_of(item)))
+
+    # -- row addressing, as on a list ---------------------------------------
+
+    def row_of(self, item):
+        return -1 if item is None else self.indexOfTopLevelItem(item)
+
+    def item(self, row):
+        return self.topLevelItem(row)
+
+    def count(self):
+        return self.topLevelItemCount()
+
+    def setCurrentRow(self, row):
+        self.setCurrentItem(self.topLevelItem(row))
+
+    # -- file drops ---------------------------------------------------------
 
     def dragEnterEvent(self, event):
         # only take file drops; anything else is left to Qt
@@ -2609,21 +3529,33 @@ class ProjectWidget(QWidget):
         self.change_user_button = QPushButton("Change")
         self.user_layout.addWidget(self.change_user_button)
 
+        add_layout = QHBoxLayout()
+        self.layout.addLayout(add_layout)
         self.add_button = QPushButton("Add Slides...")
-        self.layout.addWidget(self.add_button)
+        add_layout.addWidget(self.add_button)
+        self.add_manual_button = QPushButton("Add Annotations...")
+        self.add_manual_button.setToolTip(
+            "Match manual ROI annotation files (.json / .geojson) to these "
+            "slides by name, and copy them into the project")
+        add_layout.addWidget(self.add_manual_button)
 
         # a tally of everything that needs attention, in one line
         self.summary = QLabel("")
-        self.summary.setToolTip("\n".join(f"{glyph}  {label}"
-                                           for _, glyph, _, label in SUMMARY_PARTS))
+        self.summary.setWordWrap(True)
+        self.summary.setToolTip(
+            "\u26a0  no _log.pkl \u00b7 \u2717  archive not found\n"
+            "orange \u25a0  concern \u00b7 red \u25a0 / \u2298  failure\n"
+            "\U0001F4AC  has a QC comment\n"
+            "green \u2713  manual ROIs \u00b7 NA  manual file only flags the "
+            "slide (nothing to annotate)")
         self.layout.addWidget(self.summary)
 
-        # project order, or the slides gathered under their QC verdict
+        # project order, or the slides gathered under one QC axis
         order_layout = QHBoxLayout()
         self.layout.addLayout(order_layout)
         order_layout.addWidget(QLabel("Order:"))
         self.order_combo = QComboBox()
-        self.order_combo.addItems([ORDER_PROJECT, ORDER_QC])
+        self.order_combo.addItems([ORDER_PROJECT, *ORDER_GROUPS])
         order_layout.addWidget(self.order_combo, 1)
 
         # entry indices in the order shown, and entry index -> list row. Rows
@@ -2637,7 +3569,8 @@ class ProjectWidget(QWidget):
         self.slide_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.layout.addWidget(self.slide_list)
 
-        self.hint = QLabel("...or drag .npz / _log.pkl files or folders here")
+        self.hint = QLabel("...or drag .npz / _log.pkl files or folders here, "
+                           "or .json annotation files")
         self.hint.setWordWrap(True)
         self.layout.addWidget(self.hint)
 
@@ -2647,7 +3580,7 @@ class ProjectWidget(QWidget):
         self.layout.addWidget(self.delete_button)
 
     def set_project(self, project):
-        """Rebuild the list from the project, one colour-coded row per slide.
+        """Rebuild the list from the project, one row per slide.
 
         Signals are blocked while rebuilding so repopulating the list does not
         look like the user picking a different slide.
@@ -2658,10 +3591,11 @@ class ProjectWidget(QWidget):
         self.slide_list.clear()
         self.order, self.rows = [], {}
 
-        if self.grouped:
-            groups = [(label, [i for i, e in enumerate(project.entries)
-                               if project.qc_status(e.name) == status])
-                      for status, label in QC_GROUPS]
+        axis = self.grouped
+        if axis:
+            groups = [(option, [i for i, e in enumerate(project.entries)
+                                if project.qc_tier(e.name, axis) == tier])
+                      for tier, option in enumerate(prj.QC_OPTIONS[axis])]
         else:
             groups = [(None, list(range(len(project.entries))))]
 
@@ -2672,69 +3606,98 @@ class ProjectWidget(QWidget):
                 self.add_header(f"{label}  ({len(members)})")
             for idx in members:
                 entry = project.entries[idx]
-                item = QListWidgetItem()
-                item.setData(Qt.UserRole, idx)
-                self.slide_list.addItem(item)
+                item = QTreeWidgetItem()
+                item.setData(COL_NAME, Qt.UserRole, idx)
+                self.slide_list.addTopLevelItem(item)
                 self.rows[idx] = self.slide_list.count() - 1
                 self.order.append(idx)
-                self.set_row(idx, entry,
-                             project.annotation_count(entry),
-                             project.qc_record(entry.name),
-                             project.is_rated(entry.name))
+                self.refresh_row(project, idx)
         self.slide_list.blockSignals(False)
         self.update_summary(project)
 
     @property
     def grouped(self):
-        return self.order_combo.currentText() == ORDER_QC
+        """The QC axis the list is grouped by, or None in project order."""
+        return ORDER_GROUPS.get(self.order_combo.currentText())
 
     def add_header(self, text):
-        """A bold, unselectable row naming the QC group below it."""
-        item = QListWidgetItem(text)
+        """A bold, unselectable row naming the group below it."""
+        item = QTreeWidgetItem([text])
         item.setFlags(Qt.NoItemFlags)
-        font = item.font()
+        font = item.font(0)
         font.setBold(True)
-        item.setFont(font)
-        item.setForeground(self.palette().color(QPalette.WindowText))
-        self.slide_list.addItem(item)
+        item.setFont(0, font)
+        item.setForeground(0, self.palette().color(QPalette.WindowText))
+        self.slide_list.addTopLevelItem(item)
+        # spanning is a property of the item's place in the tree, so it can
+        # only be set once the item is in it
+        item.setFirstColumnSpanned(True)
 
     def entry_at(self, row):
         """The entry index behind a list row, or None for a header."""
         item = self.slide_list.item(row)
-        return None if item is None else item.data(Qt.UserRole)
+        return None if item is None else item.data(COL_NAME, Qt.UserRole)
 
     def selected_entries(self):
         """Entry indices of the selected rows, in project order."""
-        return sorted(i for i in (item.data(Qt.UserRole)
+        return sorted(i for i in (item.data(COL_NAME, Qt.UserRole)
                                   for item in self.slide_list.selectedItems())
                       if i is not None)
 
     def update_summary(self, project):
         """Count the slides and everything flagged on them, nonzero parts only."""
-        counts = dict.fromkeys((part[0] for part in SUMMARY_PARTS), 0)
-        for entry in project.entries:
-            if entry.status == prj.STATUS_NO_LOG:
-                counts["no_log"] += 1
-            elif entry.status == prj.STATUS_MISSING:
-                counts["missing"] += 1
+        entries = project.entries
 
-            status = project.qc_status(entry.name)
-            if status == "Minor errors":
-                counts["minor"] += 1
-            elif status == "Fail":
-                counts["fail"] += 1
-            elif status == "Bad tissue":
-                counts["bad"] += 1
-            if project.is_rated(entry.name):
-                counts["rated"] += 1
+        def count(glyph, colour, n, word=""):
+            glyph = f'<span style="color:{colour}">{glyph}</span>' if colour else glyph
+            return f"{glyph}{n}" + (f" {word}" if word else "")
 
-        flags = "".join(
-            f'&nbsp; <span style="color:{colour}">{glyph}</span>{counts[key]}'
-            if colour else f"&nbsp; {glyph}{counts[key]}"
-            for key, glyph, colour, _ in SUMMARY_PARTS if counts[key])
-        self.summary.setText(f"<b>{len(project.entries)}</b> slides{flags}")
+        sections = []
+        parts = [count(glyph, None, n)
+                 for status, glyph, _ in SUMMARY_IMPORT
+                 for n in [sum(e.status == status for e in entries)] if n]
+        if parts:
+            sections.append(" ".join(parts))
 
-    def set_row(self, idx, entry, n_annotations, qc=prj.QC_EMPTY, rated=False):
+        for key, label, tiers in SUMMARY_QC:
+            parts = [count(glyph, QC_TIER_COLOURS[tier], n, word)
+                     for tier, (glyph, word) in enumerate(tiers, start=1)
+                     for n in [sum(project.qc_tier(e.name, key) == tier
+                                   for e in entries)] if n]
+            if parts:
+                sections.append(f"{label}: " + " ".join(parts))
+
+
+        commented = sum(project.has_comment(e.name) for e in entries)
+        if commented:
+            sections.append(count(COMMENT_GLYPH, None, commented, "commented"))
+
+        states = [manual_state(project.manual_path(e)) for e in entries]
+        parts = [count(text, colour, n, word) if text == "\u2713"
+                 else f'<span style="color:{colour}">{text}</span> {n}'
+                 for state, word in ((ap.STATE_DRAWN, "manual"),
+                                     (ap.STATE_FLAGGED, ""),
+                                     (ap.STATE_EMPTY, ""),
+                                     (ap.STATE_UNREADABLE, ""))
+                 for text, colour, _ in [MANUAL_MARKS[state]]
+                 for n in [states.count(state)] if n]
+        if parts:
+            sections.append(" \u00b7 ".join(parts))
+
+        text = f"<b>{len(entries)}</b> slides"
+        if sections:
+            text += " &nbsp;" + " &nbsp;|&nbsp; ".join(sections)
+        self.summary.setText(text)
+
+    def refresh_row(self, project, idx):
+        """Redraw one slide's row from everything the project knows about it."""
+        entry = project.entries[idx]
+        self.set_row(idx, entry, project.annotation_count(entry),
+                     project.qc_record(entry.name),
+                     manual_state(project.manual_path(entry)))
+
+    def set_row(self, idx, entry, n_annotations, qc=prj.QC_EMPTY,
+                manual=None):
         """Fill in one row. Kept separate so a single slide can be refreshed
         after it is annotated, rather than re-reading every project file.
         idx is the entry's index in the project, not its row in the list."""
@@ -2742,18 +3705,547 @@ class ProjectWidget(QWidget):
         item = None if row is None else self.slide_list.item(row)
         if item is None:
             return
-        text, icon, tip, struck = entry_row(entry, n_annotations, qc, rated)
-        item.setText(text)
-        item.setToolTip(tip)
-        # an empty icon clears the chip when a row stops being flagged
-        item.setIcon(icon)
+
+        glyph, _ = ENTRY_STATUS_DISPLAY[entry.status]
+        item.setText(COL_STATUS, glyph.strip())
+        item.setText(COL_ROIS, f"{ANNOTATED_GLYPH}{n_annotations}"
+                     if n_annotations else "")
+        text, colour, _ = MANUAL_MARKS.get(manual, ("", MANUAL_GLYPH_COLOUR, ""))
+        item.setText(COL_MANUAL, text)
+        item.setForeground(COL_MANUAL, QColor(colour))
+        item.setTextAlignment(COL_MANUAL, Qt.AlignCenter)
+        item.setText(COL_NAME, entry.name)
+
+        for key, col in COL_QC.items():
+            tier = prj.qc_tier(qc, key)
+            # an empty icon clears the square when an axis returns to default
+            item.setIcon(col, chip_icon(QC_TIER_COLOURS[tier]) if tier else QIcon())
+
+        # shown on its own, so a comment left without changing any verdict
+        # still stands out
+        commented = bool((qc.get("comments") or "").strip())
+        item.setText(COL_COMMENT, COMMENT_GLYPH if commented else "")
+        item.setForeground(COL_COMMENT, QColor(COMMENT_COLOUR))
+        item.setTextAlignment(COL_COMMENT, Qt.AlignCenter)
+
+        tip = entry_tooltip(entry, n_annotations, qc, manual)
+        for col in range(len(LIST_HEADERS)):
+            item.setToolTip(col, tip)
 
         # bad tissue: struck through, and red because Qt draws the strike in
         # the text colour. An empty brush restores the theme default.
-        font = item.font()
+        struck = prj.qc_tier(qc, "quality") == 2
+        font = item.font(COL_NAME)
         font.setStrikeOut(struck)
-        item.setFont(font)
-        item.setForeground(QColor(QC_BAD_TISSUE_COLOUR) if struck else QBrush())
+        item.setFont(COL_NAME, font)
+        item.setForeground(COL_NAME,
+                           QColor(QC_BAD_TISSUE_COLOUR) if struck else QBrush())
+
+
+class ImportReportDialog(QDialog):
+    """What an import skipped, and why: one row per file, sortable.
+
+    A table rather than a message box, since a dropped cohort folder can skip
+    dozens of files and the reasons are long enough to wrap badly.
+    """
+
+    def __init__(self, added, rejected, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Import")
+        self.resize(900, 380)
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+
+        heading = QLabel(f"Imported <b>{len(added)}</b> slide(s). "
+                         f"Skipped <b>{len(rejected)}</b> file(s):")
+        layout.addWidget(heading)
+
+        table = QTreeWidget()
+        table.setRootIsDecorated(False)
+        table.setIndentation(0)
+        table.setAlternatingRowColors(True)
+        # project.py words an incomplete archive as "<problem> - no <arrays>";
+        # the two halves get their own columns so the table stays narrow
+        table.setHeaderLabels(["File", "Problem", "Missing arrays"])
+        for path, why in sorted(rejected, key=lambda r: (r[1], r[0])):
+            problem, _, missing = why.partition(" - no ")
+            item = QTreeWidgetItem([os.path.basename(path), problem, missing])
+            for col in range(3):
+                item.setToolTip(col, f"{path}\n{why}")
+            table.addTopLevelItem(item)
+        table.setSortingEnabled(True)
+        table.sortByColumn(1, Qt.AscendingOrder)
+        for col in range(3):
+            table.resizeColumnToContents(col)
+        layout.addWidget(table)
+
+        if any(why.startswith("incomplete") for _, why in rejected):
+            note = QLabel("Incomplete NEUSEG output usually means the pipeline "
+                          "stopped before segmentation on that slide; re-run "
+                          "NEUSEG on it, then import again. Hover a row for "
+                          "its full path.")
+            note.setWordWrap(True)
+            note.setStyleSheet("color: palette(placeholder-text);")
+            layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        copy_button = QPushButton("Copy List")
+        copy_button.setToolTip("Copy the skipped paths and reasons, tab-separated")
+        copy_button.pressed.connect(lambda: QApplication.clipboard().setText(
+            "\n".join(f"{p}\t{why}" for p, why in rejected)))
+        buttons.addWidget(copy_button)
+        buttons.addStretch()
+        ok_button = QPushButton("OK")
+        ok_button.setDefault(True)
+        ok_button.pressed.connect(self.accept)
+        buttons.addWidget(ok_button)
+
+
+class ManualImportDialog(QDialog):
+    """Match manual annotation files to the project's slides, then load them.
+
+    Files can be chosen or dropped, as a subset or a superset of the project:
+    files naming no slide in the project are listed apart and left out. A
+    slide with more than one candidate file gets a choice; any row's file can
+    be swapped with Edit.
+    """
+
+    COL_USE, COL_SLIDE, COL_FILE, COL_STATUS, COL_EDIT = range(5)
+    HEADERS = ("Load", "Slide", "Annotation file", "Status", "")
+
+    def __init__(self, project, paths=(), parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Add Manual ROI Annotations")
+        self.resize(1100, 560)
+        self.setAcceptDrops(True)
+
+        self.files = []         # every annotation file offered so far
+        self.candidates = {}    # slide name -> files naming it
+        self.unmatched_files = []
+        self.choice = {}        # slide name -> chosen file
+        self.statuses = {}      # file -> (readable, text)
+
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+
+        top = QHBoxLayout()
+        layout.addLayout(top)
+        self.heading = QLabel("")
+        self.heading.setStyleSheet("font-size: 15px;")
+        top.addWidget(self.heading)
+        # what the matched files hold, in the slide list's own marks
+        self.breakdown = QLabel("")
+        self.breakdown.setStyleSheet("font-size: 13px; margin-left: 14px;")
+        top.addWidget(self.breakdown, 1)
+        files_button = QPushButton("Choose Files...")
+        files_button.pressed.connect(self.choose_files)
+        top.addWidget(files_button)
+        folder_button = QPushButton("Choose Folder...")
+        folder_button.pressed.connect(self.choose_folder)
+        top.addWidget(folder_button)
+
+        self.subheading = QLabel("")
+        self.subheading.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(self.subheading)
+
+        self.table = QTreeWidget()
+        self.table.setRootIsDecorated(False)
+        self.table.setIndentation(0)
+        self.table.setAlternatingRowColors(True)
+        self.table.setUniformRowHeights(True)
+        self.table.setHeaderLabels(self.HEADERS)
+        self.table.header().setStretchLastSection(False)
+        self.table.itemChanged.connect(lambda *_: self.update_heading())
+        layout.addWidget(self.table, 3)
+
+        self.unmatched_box = QGroupBox("")
+        unmatched_layout = QVBoxLayout()
+        self.unmatched_box.setLayout(unmatched_layout)
+        self.unmatched = QTreeWidget()
+        self.unmatched.setRootIsDecorated(False)
+        self.unmatched.setIndentation(0)
+        self.unmatched.setHeaderLabels(["File", "Reads as slide"])
+        unmatched_layout.addWidget(self.unmatched)
+        layout.addWidget(self.unmatched_box, 1)
+
+        self.drop_hint = QLabel(
+            "Drop .json / .geojson files or folders here. Files are matched by "
+            "name; the matched ones are copied into the project's "
+            f"{prj.MANUAL_DIR} folder, replacing any earlier copy.")
+        self.drop_hint.setWordWrap(True)
+        self.drop_hint.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(self.drop_hint)
+
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        buttons.addStretch()
+        cancel = QPushButton("Cancel")
+        cancel.pressed.connect(self.reject)
+        buttons.addWidget(cancel)
+        self.load_button = QPushButton("Load Annotations")
+        self.load_button.setDefault(True)
+        self.load_button.setStyleSheet(MANUAL_BUTTON_STYLE)
+        self.load_button.pressed.connect(self.accept)
+        buttons.addWidget(self.load_button)
+
+        self.add_files(paths)
+
+    # -- gathering files ----------------------------------------------------
+
+    def choose_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, caption="Choose manual annotation files",
+            filter="Annotations (*.json *.geojson)")
+        self.add_files(paths)
+
+    def choose_folder(self):
+        path = QFileDialog.getExistingDirectory(
+            self, caption="Choose a folder of manual annotations")
+        if path:
+            self.add_files([path])
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    dragMoveEvent = dragEnterEvent
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.add_files(paths)
+            event.acceptProposedAction()
+
+    def add_files(self, paths):
+        """Take in more files: earlier ones stay, so drops can be combined."""
+        found = ap.collect_annotation_files(paths)
+        if not found:
+            self.rebuild()
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.files = list(dict.fromkeys(self.files + found))
+            result = ap.match_files(self.files, [e.name for e in self.project.entries])
+            self.candidates = result.matches
+            self.unmatched_files = result.unmatched
+            # only matched files are opened, so a folder of thousands is quick
+            for paths_ in self.candidates.values():
+                for path in paths_:
+                    if path not in self.statuses:
+                        self.statuses[path] = ap.describe(path)
+            # keep earlier picks, Edit's included; otherwise the first
+            # readable candidate
+            for slide, paths_ in self.candidates.items():
+                self.choice.setdefault(slide, next(
+                    (q for q in paths_ if self.statuses[q][0]), paths_[0]))
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.rebuild()
+
+    # -- the tables ---------------------------------------------------------
+
+    def rebuild(self):
+        self.table.blockSignals(True)
+        self.table.clear()
+        order = [e.name for e in self.project.entries]
+        for slide in sorted(self.candidates, key=order.index):
+            item = QTreeWidgetItem()
+            item.setData(self.COL_SLIDE, Qt.UserRole, slide)
+            self.table.addTopLevelItem(item)
+            self.fill_row(item)
+        self.table.blockSignals(False)
+        for col in range(len(self.HEADERS)):
+            self.table.resizeColumnToContents(col)
+        self.table.setColumnWidth(self.COL_FILE,
+                                  max(self.table.columnWidth(self.COL_FILE), 320))
+
+        self.unmatched.clear()
+        for path in self.unmatched_files:
+            item = QTreeWidgetItem([os.path.basename(path), ap.slide_name_of(path)])
+            item.setToolTip(0, path)
+            self.unmatched.addTopLevelItem(item)
+        for col in range(2):
+            self.unmatched.resizeColumnToContents(col)
+        self.unmatched_box.setTitle(
+            f"No matching slide in this project ({len(self.unmatched_files)}) "
+            "- not loaded")
+        self.unmatched_box.setVisible(bool(self.unmatched_files))
+        self.update_heading()
+
+    def fill_row(self, item):
+        slide = item.data(self.COL_SLIDE, Qt.UserRole)
+        paths = self.candidates[slide]
+        path = self.choice[slide]
+        readable, status = self.statuses.get(path) or ap.describe(path)
+        self.statuses[path] = (readable, status)
+
+        entry = next(e for e in self.project.entries if e.name == slide)
+        flagged = manual_state(path) == ap.STATE_FLAGGED
+        notes = [status + (" \u00b7 NA flag only" if flagged else "")]
+        if len(paths) > 1:
+            notes.append(f"{len(paths)} candidate files - choose one")
+        if self.project.has_manual(entry):
+            notes.append("replaces the current one")
+
+        item.setText(self.COL_SLIDE, slide)
+        item.setText(self.COL_STATUS, " \u00b7 ".join(notes))
+        item.setForeground(self.COL_STATUS,
+                           QColor(QC_BAD_TISSUE_COLOUR) if not readable
+                           else QColor(MANUAL_FLAG_COLOUR) if flagged else QBrush())
+        item.setToolTip(self.COL_FILE, path)
+        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+        # unreadable files start unticked; ticking one anyway is allowed
+        item.setCheckState(self.COL_USE, Qt.Checked if readable else Qt.Unchecked)
+
+        if len(paths) > 1:
+            combo = QComboBox()
+            for q in paths:
+                combo.addItem(os.path.basename(q), q)
+            if path not in paths:
+                combo.addItem(os.path.basename(path), path)
+            combo.setCurrentIndex(combo.findData(path))
+            combo.currentIndexChanged.connect(
+                lambda _, c=combo, it=item: self.pick(it, c.currentData()))
+            self.table.setItemWidget(item, self.COL_FILE, combo)
+        else:
+            self.table.removeItemWidget(item, self.COL_FILE)
+            item.setText(self.COL_FILE, os.path.basename(path))
+
+        edit = QPushButton("Edit...")
+        edit.setToolTip("Use a different file for this slide")
+        edit.pressed.connect(lambda it=item: self.edit_row(it))
+        self.table.setItemWidget(item, self.COL_EDIT, edit)
+
+    def pick(self, item, path):
+        slide = item.data(self.COL_SLIDE, Qt.UserRole)
+        self.choice[slide] = path
+        if path not in self.candidates[slide]:
+            self.candidates[slide].append(path)
+        self.table.blockSignals(True)
+        self.fill_row(item)
+        self.table.blockSignals(False)
+        self.update_heading()
+
+    def edit_row(self, item):
+        slide = item.data(self.COL_SLIDE, Qt.UserRole)
+        start = os.path.dirname(self.choice[slide])
+        path, _ = QFileDialog.getOpenFileName(
+            self, caption=f"Annotation file for {slide}", dir=start,
+            filter="Annotations (*.json *.geojson)")
+        if path:
+            self.pick(item, os.path.abspath(path))
+
+    def update_heading(self):
+        n_slides = len(self.project.entries)
+        n_chosen = len(self.chosen())
+        self.heading.setText(f"<b>{n_chosen} / {n_slides}</b> matches found")
+
+        # every matched slide, by what its chosen file holds
+        states = [manual_state(path) for path in self.choice.values()
+                  if path is not None]
+        words = {ap.STATE_DRAWN: "with ROIs", ap.STATE_FLAGGED: "flag only",
+                 ap.STATE_EMPTY: "empty", ap.STATE_UNREADABLE: "unreadable"}
+        self.breakdown.setText(" &nbsp;\u00b7&nbsp; ".join(
+            f'<span style="color:{MANUAL_MARKS[state][1]}"><b>{MANUAL_MARKS[state][0]}</b></span>'
+            f" {n} {word}"
+            for state, word in words.items()
+            for n in [states.count(state)] if n))
+        n_multi = sum(len(v) > 1 for v in self.candidates.values())
+        bits = [f"{len(self.files)} file(s) offered",
+                f"{len(self.candidates)} slide(s) matched",
+                f"{len(self.unmatched_files)} file(s) match no slide"]
+        if n_multi:
+            bits.append(f"{n_multi} slide(s) with several candidates")
+        self.subheading.setText(" \u00b7 ".join(bits) if self.files else
+                                "Choose or drop annotation files to begin.")
+        self.load_button.setEnabled(n_chosen > 0)
+
+    def chosen(self):
+        """Slide name -> the file to copy in, for every ticked row."""
+        out = {}
+        for i in range(self.table.topLevelItemCount()):
+            item = self.table.topLevelItem(i)
+            if item.checkState(self.COL_USE) == Qt.Checked:
+                slide = item.data(self.COL_SLIDE, Qt.UserRole)
+                out[slide] = self.choice[slide]
+        return out
+
+
+def manual_icon(size=56):
+    """A dashed yellow box on a dark outline: what a manual ROI looks like."""
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    qp = QPainter(pixmap)
+    qp.setRenderHint(QPainter.Antialiasing)
+    qp.setBrush(QColor(255, 214, 0, 40))
+    box = QRect(8, 12, size - 16, size - 24)
+    for pen in (QPen(QColor(MANUAL_OUTLINE), 5),
+                QPen(QColor(MANUAL_COLOUR), 3, Qt.DashLine)):
+        qp.setPen(pen)
+        qp.drawRoundedRect(box, 3, 3)
+        qp.setBrush(Qt.NoBrush)
+    qp.end()
+    return pixmap
+
+
+class ManualOfferDialog(QDialog):
+    """Asked once, after a new project's first slides: add manual ROIs now?"""
+
+    def __init__(self, n_added, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Manual ROI Annotations")
+        self.setMinimumWidth(580)
+
+        layout = QVBoxLayout()
+        layout.setContentsMargins(22, 20, 22, 16)
+        layout.setSpacing(12)
+        self.setLayout(layout)
+
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        layout.addLayout(top)
+        icon = QLabel()
+        icon.setPixmap(manual_icon())
+        icon.setAlignment(Qt.AlignTop)
+        top.addWidget(icon)
+
+        text = QVBoxLayout()
+        text.setSpacing(6)
+        top.addLayout(text, 1)
+        title = QLabel("Add manual ROI annotations?")
+        title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        text.addWidget(title)
+        added = QLabel(f"{n_added} slide(s) were just added to this project.")
+        added.setStyleSheet("color: palette(placeholder-text);")
+        text.addWidget(added)
+
+        points = QLabel(
+            "<table cellspacing='0' cellpadding='3'>"
+            "<tr><td>\u2022</td><td>Choose or drop <b>.json / .geojson</b> files "
+            "- a whole folder is fine</td></tr>"
+            "<tr><td>\u2022</td><td>Each file is <b>matched to its slide by name</b>; "
+            "files for other slides are ignored</td></tr>"
+            "<tr><td>\u2022</td><td>Shown as a <b>dashed yellow outline</b>, "
+            "read-only - press <b>R</b> to hide or show</td></tr>"
+            "</table>")
+        points.setWordWrap(True)
+        text.addWidget(points)
+
+        later = QLabel("You can do this any time with <b>Add Annotations...</b> "
+                       "in the Project panel.")
+        later.setWordWrap(True)
+        later.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(later)
+
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        buttons.addStretch()
+        not_now = QPushButton("Not Now")
+        not_now.pressed.connect(self.reject)
+        buttons.addWidget(not_now)
+        choose = QPushButton("Choose Annotations...")
+        choose.setStyleSheet(MANUAL_BUTTON_STYLE)
+        choose.setDefault(True)
+        choose.pressed.connect(self.accept)
+        buttons.addWidget(choose)
+
+
+class ManualAnnotationWindow(QWidget):
+    """What was read from one slide's manual annotation file.
+
+    Two tabs: the parsed objects, saying which are drawn and why any are not,
+    and the file itself, pretty-printed.
+    """
+
+    HEADERS = ("ROI name", "Class", "Geometry", "Shape", "Vertices", "Displayed")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlag(Qt.Window)
+        self.setWindowTitle("Manual ROI Annotation")
+        self.resize(820, 560)
+
+        layout = QVBoxLayout()
+        self.setLayout(layout)
+        self.title = QLabel("")
+        self.title.setStyleSheet("font-weight: bold; font-size: 14px;")
+        self.title.setWordWrap(True)
+        layout.addWidget(self.title)
+        self.details = QLabel("")
+        self.details.setWordWrap(True)
+        self.details.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.details.setStyleSheet("color: palette(placeholder-text);")
+        layout.addWidget(self.details)
+
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs)
+
+        self.table = QTreeWidget()
+        self.table.setRootIsDecorated(False)
+        self.table.setIndentation(0)
+        self.table.setAlternatingRowColors(True)
+        self.table.setUniformRowHeights(True)
+        self.table.setHeaderLabels(self.HEADERS)
+        self.table.setSortingEnabled(True)
+        self.tabs.addTab(self.table, "Parsed Objects")
+
+        self.raw = QPlainTextEdit()
+        self.raw.setReadOnly(True)
+        self.raw.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self.raw.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        self.tabs.addTab(self.raw, "Raw JSON")
+
+    def set_state(self, slide_name, path, source, result, error):
+        self.title.setText(slide_name)
+        lines = [f"Copy in project: {path}"]
+        if source:
+            lines.append(f"Copied from: {source}")
+        if result is not None:
+            drawn = len(result.drawn)
+            lines.append(
+                f"{len(result.parts)} object(s), {drawn} displayed, "
+                f"{len(result.parts) - drawn} not displayed \u00b7 coordinates "
+                f"divided by {result.scale:g} (full resolution \u2192 thumbnail"
+                + (", assumed: no usable log)" if result.approximate else ", from the log)"))
+        if error:
+            lines.append(f"Could not be read: {error}")
+        self.details.setText("\n".join(lines))
+
+        self.table.setSortingEnabled(False)
+        self.table.clear()
+        green, red = QColor(MANUAL_GLYPH_COLOUR), QColor(QC_BAD_TISSUE_COLOUR)
+        for part in (result.parts if result else []):
+            shape = "closed" if part.closed else ("point" if part.n_vertices == 1
+                                                  else "open line")
+            shown = "\u2713" if part.drawn else f"\u2717  {part.reason}"
+            item = QTreeWidgetItem([part.name or "(no name)",
+                                    part.class_name or "(none)",
+                                    part.geometry_type, shape, "", shown])
+            # numbers sort as numbers
+            item.setData(4, Qt.DisplayRole, part.n_vertices)
+            item.setForeground(5, green if part.drawn else red)
+            self.table.addTopLevelItem(item)
+        self.table.setSortingEnabled(True)
+        for col in range(len(self.HEADERS)):
+            self.table.resizeColumnToContents(col)
+
+        self.raw.setPlainText(self.pretty(path))
+
+    @staticmethod
+    def pretty(path):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as fp:
+                text = fp.read()
+        except OSError as e:
+            return f"(could not read the file: {e.strerror})"
+        if not text.strip():
+            return "(the file is empty)"
+        try:
+            return json.dumps(json.loads(text), indent=2)
+        except ValueError:
+            return text
 
 
 class ResolvePathsDialog(QDialog):
@@ -2839,8 +4331,9 @@ class ResolvePathsDialog(QDialog):
 class QCWindow(QWidget):
     """Floating quality-control panel for one slide.
 
-    Opened from the toolbar rather than docked: it is used once per slide, so
-    it does not earn permanent space in the right-hand column.
+    Opened from the toolbar (or Q) rather than docked: it is used once per
+    slide, so it does not earn permanent space in the right-hand column. One
+    column per QC axis, each a choice of three with the first as default.
     """
 
     saved = Signal()
@@ -2849,7 +4342,12 @@ class QCWindow(QWidget):
         super().__init__(parent)
         self.setWindowFlag(Qt.Window)
         self.setWindowTitle("Quality Control")
-        self.resize(340, 220)
+        self.resize(600, 240)
+
+        # the slide this panel was opened for. Saved against this, not the
+        # window's current slide: moving to the next slide closes - and so
+        # saves - the panel after the window has already switched over
+        self.slide_name = None
 
         self.layout = QVBoxLayout()
         self.setLayout(self.layout)
@@ -2859,16 +4357,24 @@ class QCWindow(QWidget):
         self.slide_label.setStyleSheet("font-weight: bold;")
         self.layout.addWidget(self.slide_label)
 
-        # exactly one verdict per slide. "None" is the cleared state, and is
-        # what removes the row from the sheet (unless a comment is left)
-        self.group = QButtonGroup(self)
+        # exactly one option per axis; a button group per column keeps the
+        # three columns independent of each other
+        columns = QHBoxLayout()
+        self.layout.addLayout(columns)
         self.buttons = {}
-        for label in ("None",) + prj.QC_STATUSES:
-            button = QRadioButton(label)
-            self.group.addButton(button)
-            self.layout.addWidget(button)
-            self.buttons[label] = button
-        self.buttons["None"].setChecked(True)
+        for key, title, options in prj.QC_AXES:
+            box = QGroupBox(title)
+            box_layout = QVBoxLayout()
+            box.setLayout(box_layout)
+            group = QButtonGroup(self)
+            self.buttons[key] = {}
+            for option in options:
+                button = QRadioButton(option)
+                group.addButton(button)
+                box_layout.addWidget(button)
+                self.buttons[key][option] = button
+            box_layout.addStretch()
+            columns.addWidget(box)
 
         self.layout.addWidget(QLabel("Comments (optional)"))
         self.comments = QLineEdit()
@@ -2879,23 +4385,195 @@ class QCWindow(QWidget):
         self.save_button.pressed.connect(self.close)
         self.layout.addWidget(self.save_button)
 
-    def status(self):
-        """The selected status, or "" for None."""
-        for label, button in self.buttons.items():
-            if button.isChecked():
-                return "" if label == "None" else label
-        return ""
+        self.set_state(None, prj.QC_EMPTY)
+
+    def record(self):
+        """The panel's choices, as a record for Project.set_qc."""
+        record = {key: next((option for option, button in buttons.items()
+                             if button.isChecked()), prj.QC_EMPTY[key])
+                  for key, buttons in self.buttons.items()}
+        record["comments"] = self.comments.text().strip()
+        return record
 
     def set_state(self, slide_name, record):
+        self.slide_name = slide_name
         self.slide_label.setText(slide_name or "")
-        self.buttons.get(record["status"] or "None",
-                         self.buttons["None"]).setChecked(True)
-        self.comments.setText(record["comments"])
+        for key, buttons in self.buttons.items():
+            value = record.get(key)
+            buttons.get(value, buttons[prj.QC_EMPTY[key]]).setChecked(True)
+        self.comments.setText(record.get("comments", ""))
 
     def closeEvent(self, event):
         # the X and Save & Close are the same path, so neither loses the edit
         self.saved.emit()
         super().closeEvent(event)
+
+
+class RotationDial(QWidget):
+    """A round dial that turns the view, with the angle in its middle.
+
+    Dragging anywhere on it turns the slide by as much as the pointer swings
+    around the dial's centre, so grabbing it never makes the view jump. Shift
+    snaps to 15 degree steps, the wheel nudges it, and a double-click sets it
+    back upright. The knob on the rim points where the slide's top now is.
+    """
+
+    angle_changed = Signal(float)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(DIAL_SIZE, DIAL_SIZE)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip("Drag around to rotate the view\n"
+                        "Shift: 15\u00b0 steps \u00b7 wheel: fine turn \u00b7 "
+                        "Reset: back to 0\u00b0")
+        self.angle = 0.0
+        self.reset_hover = False    # the pointer is over the Reset button
+        self.reset_down = False     # the Reset button is being pressed
+        self.setMouseTracking(True)
+        self.drag = None            # [last pointer angle, view angle] while dragging
+        self.centre = QPointF()     # the dial's centre on screen, at the press
+
+    def set_angle(self, degrees):
+        self.angle = degrees
+        self.update()
+
+    def pointer_angle(self, pos):
+        """Clockwise from straight up about the centre fixed at the press, in
+        degrees, or None too close to it to say.
+
+        Screen coordinates throughout, so the reading cannot be thrown by the
+        dial itself moving.
+        """
+        dx = pos.x() - self.centre.x()
+        dy = pos.y() - self.centre.y()
+        if math.hypot(dx, dy) < 6:
+            return None
+        return math.degrees(math.atan2(dx, -dy))
+
+    def reset_rect(self):
+        """The Reset button, under the angle in the dial's middle."""
+        w, h = 44, 18
+        return QRectF((self.width() - w) / 2, self.height() / 2 + 5, w, h)
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.LeftButton
+                and self.reset_rect().contains(event.position())):
+            # a button, not a grab: it never starts a turn
+            self.reset_down = True
+            self.update()
+            event.accept()
+            return
+        if event.button() == Qt.LeftButton:
+            self.centre = QPointF(self.mapToGlobal(self.rect().center())) + QPointF(0.5, 0.5)
+            start = self.pointer_angle(event.globalPosition())
+            # (last pointer angle, unrounded view angle)
+            self.drag = None if start is None else [start, self.angle]
+            self.setCursor(Qt.ClosedHandCursor)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        event.accept()
+        hover = self.reset_rect().contains(event.position())
+        if hover != self.reset_hover:
+            self.reset_hover = hover
+            if self.drag is None:
+                self.setCursor(Qt.PointingHandCursor if hover else Qt.OpenHandCursor)
+            self.update()
+        if self.drag is None:
+            return
+        now = self.pointer_angle(event.globalPosition())
+        if now is None:
+            return
+        # accumulate step by step, each step unwrapped to -180..180, so
+        # crossing the bottom of the dial is a small step, not a full turn
+        step = (now - self.drag[0] + 180) % 360 - 180
+        self.drag[0] = now
+        self.drag[1] += step
+        angle = self.drag[1]
+        if event.modifiers() & Qt.ShiftModifier:
+            angle = 15 * round(angle / 15)
+        self.angle_changed.emit(round(angle, 1))
+
+    def mouseReleaseEvent(self, event):
+        if self.reset_down:
+            self.reset_down = False
+            # like any button: released over it, or nothing happens
+            if self.reset_rect().contains(event.position()):
+                self.angle_changed.emit(0.0)
+            self.update()
+        self.drag = None
+        self.setCursor(Qt.PointingHandCursor if self.reset_hover else Qt.OpenHandCursor)
+        event.accept()
+
+    def leaveEvent(self, event):
+        if self.reset_hover:
+            self.reset_hover = False
+            self.update()
+        super().leaveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        # a quick second click on Reset is just another press of it
+        if self.reset_rect().contains(event.position()):
+            return self.mousePressEvent(event)
+        event.accept()
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta:
+            self.angle_changed.emit(round(
+                self.angle + delta / WHEEL_NOTCH * ROTATE_DEGREES_PER_NOTCH, 1))
+        event.accept()
+
+    def paintEvent(self, event):
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QPointF(self.width() / 2, self.height() / 2)
+        r = self.width() / 2 - 6
+
+        # a translucent face, like the scale bar's, and a ring for the rim
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(QColor(255, 255, 255, 220))
+        qp.drawEllipse(c, r + 5, r + 5)
+        qp.setPen(QPen(QColor("#9e9e9e"), 2))
+        qp.setBrush(Qt.NoBrush)
+        qp.drawEllipse(c, r, r)
+
+        # a small mark at the top: where the knob sits when upright
+        qp.setPen(QPen(QColor("#9e9e9e"), 2))
+        qp.drawLine(QPointF(c.x(), c.y() - r - 4), QPointF(c.x(), c.y() - r + 3))
+
+        # the knob, where the slide's top now points
+        a = math.radians(self.angle)
+        knob = QPointF(c.x() + r * math.sin(a), c.y() - r * math.cos(a))
+        qp.setPen(QPen(QColor("#ffffff"), 1.5))
+        qp.setBrush(QColor(RANGE_SLIDER_COLOUR))
+        qp.drawEllipse(knob, 7, 7)
+
+        # the angle, a little above the middle to leave room for Reset
+        font = QFont(qp.font())
+        font.setPointSize(12)
+        font.setBold(True)
+        qp.setFont(font)
+        qp.setPen(QColor("#222222"))
+        text = f"{self.angle:.1f}\u00b0".replace(".0\u00b0", "\u00b0")
+        qp.drawText(QRectF(0, c.y() - 24, self.width(), 24),
+                    Qt.AlignHCenter | Qt.AlignBottom, text)
+
+        # Reset: greyed when already upright, darker under the pointer
+        button = self.reset_rect()
+        upright = self.angle == 0
+        fill = ("#bdbdbd" if self.reset_down else "#e0e0e0" if self.reset_hover
+                else "#f2f2f2")
+        qp.setPen(QPen(QColor("#9e9e9e"), 1))
+        qp.setBrush(QColor(fill))
+        qp.drawRoundedRect(button, 5, 5)
+        font.setPointSize(8)
+        font.setBold(False)
+        qp.setFont(font)
+        qp.setPen(QColor("#9e9e9e" if upright else "#222222"))
+        qp.drawText(button, Qt.AlignCenter, "Reset")
+        qp.end()
 
 
 class RangeSlider(QWidget):
@@ -3063,6 +4741,12 @@ class OverlayWidget(QWidget):
         self.show_contours.setChecked(True)
         self.layout.addWidget(self.show_contours)
 
+        # enabled only on a slide that has a manual annotation
+        self.show_manual = QCheckBox("Show Manual ROIs   (R)")
+        self.show_manual.setChecked(True)
+        self.show_manual.setEnabled(False)
+        self.layout.addWidget(self.show_manual)
+
         # -- GM/WM masks ---------------------------------------------------
         self.show_mask = QCheckBox("Show GM / WM Mask   (M)")
         self.layout.addWidget(self.show_mask)
@@ -3181,13 +4865,92 @@ class SegmentationWidget(QWidget):
         self.layout.addWidget(self.show_gmm_button)
 
 
-class DockWidget(QDockWidget):
-    """A dock panel wrapping one of the control widgets above."""
+class SegmentationWindow(QWidget):
+    """The Segmentation controls, in a small window of their own.
 
-    def __init__(self, name, widget_class):
+    A tool window, so it floats above the annotator rather than behind it,
+    and closing it only hides it: a run carries on, and its progress is
+    there again when the window is reopened.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.WindowType.Tool)
+        self.setWindowTitle("Segmentation")
+        self.widget = SegmentationWidget()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.widget)
+        self.setMinimumWidth(260)
+
+    def open(self):
+        """Show it beside the main window's right edge, or bring it back up."""
+        if not self.isVisible():
+            main = self.parent().frameGeometry()
+            self.adjustSize()
+            self.move(max(main.left(), main.right() - self.width() - 40),
+                      main.top() + 120)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+class DockWidget(QDockWidget):
+    """A dock panel wrapping one of the control widgets above.
+
+    Its title bar carries an arrow pointing at the window edge, which asks for
+    the panel's whole side to be tucked away; the window does the hiding.
+    """
+
+    collapse_requested = Signal()
+
+    def __init__(self, name, widget_class, arrow="\u00bb", tip=""):
         super().__init__(name)
         self.widget = widget_class()
-        self.setWidget(self.widget)
+        # in a scroll area, so a panel can be squeezed shorter than its
+        # contents. Without it the four stacked panels add their full heights
+        # into the window's minimum, which is about the screen's height, and
+        # the window cannot be dragged any shorter. Only vertically: the
+        # panel keeps its width, so nothing is ever hidden sideways
+        scroll = QScrollArea()
+        scroll.setWidget(self.widget)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # the scroll bar alone would ask for ~90 px; a strip is enough
+        scroll.setMinimumHeight(DOCK_MIN_HEIGHT)
+        scroll.setMinimumWidth(self.widget.minimumSizeHint().width()
+                               + scroll.verticalScrollBar().sizeHint().width())
+        self.setWidget(scroll)
+
+        # a custom title bar drops the float / close buttons, which only ever
+        # led to panels that could not be found again
+        # tinted and centred, so where one panel ends and the next begins
+        # reads at a glance
+        title = QWidget()
+        title.setObjectName("dockTitle")
+        title.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        title.setStyleSheet(
+            "#dockTitle { background-color: %s; }"
+            "#dockTitle QLabel { color: %s; font-weight: bold; }"
+            "#dockTitle QToolButton { color: %s; border: none; }"
+            "#dockTitle QToolButton:hover { background-color: rgba(255,255,255,40); }"
+            % (DOCK_TITLE_BACKGROUND, DOCK_TITLE_TEXT, DOCK_TITLE_TEXT))
+        layout = QHBoxLayout(title)
+        layout.setContentsMargins(4, 3, 4, 3)
+        button = QToolButton()
+        button.setText(arrow)
+        button.setAutoRaise(True)
+        button.setToolTip(tip)
+        button.clicked.connect(self.collapse_requested)
+        # an empty twin on the far side keeps the name truly centred
+        balance = QWidget()
+        balance.setFixedWidth(button.sizeHint().width())
+        label = QLabel(name)
+        label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(balance)
+        layout.addWidget(label, 1)
+        layout.addWidget(button)
+        self.setTitleBarWidget(title)
 
 
 # ---------------------------------------------------------------------------

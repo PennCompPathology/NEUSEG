@@ -8,6 +8,8 @@ in the spirit of a QuPath project:
     MyProject/
         project.json                              manifest: user + slide entries
         annotations/<slide>_annotations.geojson    ROIs drawn in this project
+        Manual_Annotations/<slide>.json           manual ROIs, copied in as a
+                                                  read-only reference
 
 The slides themselves are never copied. The manifest records where each `.npz`
 lives, so an archive can sit on an external drive and still be annotated from a
@@ -24,6 +26,7 @@ Layout of this file:
 
 import os
 import csv
+import shutil
 import json
 import datetime
 
@@ -31,22 +34,46 @@ import numpy as np
 
 PROJECT_FILE = "project.json"
 ANNOTATION_DIR = "annotations"
+MANUAL_DIR = "Manual_Annotations"
+MANUAL_EXTENSIONS = (".json", ".geojson")
 PROJECT_VERSION = 1
 
 ANNOTATION_SUFFIX = "_annotations.geojson"
 LOG_SUFFIX = "_log.pkl"
 
-# quality control lives in one sheet per project; the statuses are expected to
-# grow, so everything downstream reads them from this tuple. A slide takes at
-# most one of them - bad tissue is a verdict of its own, not a flag on a grade.
+# quality control lives in one sheet per project. A slide is graded on three
+# independent axes, each with three tiers: the first option is the default, the
+# second a concern, the third a failure. Everything downstream reads the axes
+# from this tuple: (record key, sheet column / panel title, options by tier).
 QC_SUFFIX = "_QC.csv"
-QC_STATUSES = ("Minor errors", "Fail", "Bad tissue")
+QC_AXES = (
+    ("quality",    "Slide Quality",         ("Good tissue", "Usable tissue", "Bad tissue")),
+    ("neuseg",     "NEUSEG Results",        ("Good", "Minor errors", "Fail")),
+    ("confidence", "Annotation Confidence", ("High", "Medium", "Low")),
+)
+QC_OPTIONS = {key: options for key, _, options in QC_AXES}
 
-QC_COLUMNS = ("Slidename", "QC Status", "Comments")
-QC_EMPTY = {"status": "", "comments": ""}
+QC_COLUMNS = ("Slidename",) + tuple(title for _, title, _ in QC_AXES) + ("Comments",)
+QC_EMPTY = {**{key: options[0] for key, options in QC_OPTIONS.items()},
+            "comments": ""}
 
-# sheets written before bad tissue became a status carried it in its own column
+# older sheets carried one verdict in a "QC Status" column, and before that bad
+# tissue in a column of its own; both are read into the matching axis
+LEGACY_STATUS_COLUMN = "QC Status"
 LEGACY_BAD_TISSUE_COLUMN = "Bad Tissue"
+
+
+def qc_tier(record, key):
+    """0 for the default option on this axis, 1 for a concern, 2 for a failure."""
+    options = QC_OPTIONS[key]
+    value = record.get(key, options[0])
+    return options.index(value) if value in options else 0
+
+
+def qc_is_default(record):
+    """True when nothing is worth a row in the sheet: all defaults, no comment."""
+    return (not record.get("comments")
+            and all(qc_tier(record, key) == 0 for key in QC_OPTIONS))
 
 # an archive is only a slide if it carries every array the annotator renders;
 # a partial pipeline run is rejected at import rather than failing on load
@@ -98,15 +125,16 @@ def find_log_file(npz_path):
     return log_path if os.path.exists(log_path) else None
 
 
-def is_slide_archive(path):
-    """True when the file is an .npz holding every array the annotator needs."""
-    if not path.endswith(".npz"):
-        return False
+def missing_arrays(path):
+    """The required arrays an .npz lacks ([] if complete), or None if unreadable.
+
+    Only the archive's index is read, not the arrays themselves.
+    """
     try:
         with np.load(path, allow_pickle=True) as z:
-            return all(k in z.files for k in REQUIRED_ARRAYS)
+            return [k for k in REQUIRED_ARRAYS if k not in z.files]
     except Exception:
-        return False
+        return None
 
 
 def common_relocation(old_path, new_path):
@@ -150,10 +178,15 @@ def collect_slide_paths(paths):
             # keyed by slide name so it can be matched to its archive below
             log_paths[os.path.basename(path)[:-len(LOG_SUFFIX)]] = path
         elif path.endswith(".npz"):
-            if is_slide_archive(path):
+            missing = missing_arrays(path)
+            if missing == []:
                 npz_paths.append(path)
+            elif missing is None:
+                rejected.append((path, "could not be read (damaged or not a NumPy archive)"))
             else:
-                rejected.append((path, "missing required arrays"))
+                # usually a pipeline run that stopped before segmentation
+                rejected.append((path, "incomplete NEUSEG output - no "
+                                       + ", ".join(missing)))
         elif os.path.isfile(path):
             rejected.append((path, "not an .npz or _log.pkl"))
 
@@ -173,7 +206,8 @@ class Project:
         self.entries = entries if entries is not None else []
         self.created = created or datetime.datetime.now().isoformat(timespec="seconds")
         self.qc = {}            # slide name -> record
-        self.rated = set()      # slide names marked as having ratings
+        self.rotation = {}      # slide name -> degrees clockwise, for viewing
+        self.manual_sources = {}  # slide name -> where its manual file was copied from
 
     # -- locations ----------------------------------------------------------
 
@@ -217,6 +251,48 @@ class Project:
     def name(self):
         return os.path.basename(self.path)
 
+    # -- manual annotations -------------------------------------------------
+
+    @property
+    def manual_dir(self):
+        return os.path.join(self.path, MANUAL_DIR)
+
+    def manual_path(self, entry):
+        """This slide's copied manual annotation file, or None."""
+        for ext in MANUAL_EXTENSIONS:
+            path = os.path.join(self.manual_dir, entry.name + ext)
+            if os.path.exists(path):
+                return path
+        return None
+
+    def has_manual(self, entry):
+        return self.manual_path(entry) is not None
+
+    def add_manual(self, entry, source):
+        """Copy a manual annotation file in as this slide's reference.
+
+        A copy, not a link: the project keeps working with the source drive
+        unplugged, and a later edit to the source cannot change what is shown.
+        The copy is named after the slide, so the lookup never has to match
+        names again; the original path is kept in the manifest.
+        """
+        os.makedirs(self.manual_dir, exist_ok=True)
+        self.remove_manual(entry, save=False)
+        ext = os.path.splitext(source)[1].lower()
+        ext = ext if ext in MANUAL_EXTENSIONS else ".json"
+        shutil.copy2(source, os.path.join(self.manual_dir, entry.name + ext))
+        self.manual_sources[entry.name] = os.path.abspath(source)
+        self.save()
+
+    def remove_manual(self, entry, save=True):
+        for ext in MANUAL_EXTENSIONS:
+            path = os.path.join(self.manual_dir, entry.name + ext)
+            if os.path.exists(path):
+                os.remove(path)
+        self.manual_sources.pop(entry.name, None)
+        if save:
+            self.save()
+
     # -- quality control ----------------------------------------------------
 
     @property
@@ -226,10 +302,10 @@ class Project:
     def read_qc(self):
         """Load the QC sheet into {slide name: record}.
 
-        Missing columns read as empty, so a sheet written before a column
-        existed still loads. An old sheet's "Bad Tissue" = Yes becomes the Bad
-        tissue status, overriding any grade it was paired with; that grade is
-        kept in the comments so nothing is silently lost.
+        Missing or unrecognised cells read as that axis's default, so a sheet
+        written before a column existed still loads. Older one-verdict sheets
+        are mapped onto the axes: "Bad tissue" (or the even older "Bad Tissue"
+        = Yes column) to Slide Quality, "Minor errors" / "Fail" to NEUSEG.
         """
         qc = {}
         if not os.path.exists(self.qc_path):
@@ -240,19 +316,23 @@ class Project:
                     name = (row.get(QC_COLUMNS[0]) or "").strip()
                     if not name:
                         continue
-                    status = (row.get(QC_COLUMNS[1]) or "").strip()
-                    comments = (row.get(QC_COLUMNS[2]) or "").strip()
-                    legacy_bad = ((row.get(LEGACY_BAD_TISSUE_COLUMN) or "")
-                                  .strip().lower() in ("yes", "true", "1"))
-                    if legacy_bad and status != "Bad tissue":
-                        if status:
-                            note = f"(was also: {status})"
-                            comments = f"{comments} {note}".strip()
-                        status = "Bad tissue"
-                    if status and status not in QC_STATUSES:
-                        status = ""
-                    if status or comments:
-                        qc[name] = {"status": status, "comments": comments}
+                    record = dict(QC_EMPTY)
+                    for key, title, options in QC_AXES:
+                        value = (row.get(title) or "").strip()
+                        if value in options:
+                            record[key] = value
+                    record["comments"] = (row.get("Comments") or "").strip()
+
+                    legacy = (row.get(LEGACY_STATUS_COLUMN) or "").strip()
+                    for key, options in QC_OPTIONS.items():
+                        if legacy in options:
+                            record[key] = legacy
+                    if ((row.get(LEGACY_BAD_TISSUE_COLUMN) or "")
+                            .strip().lower() in ("yes", "true", "1")):
+                        record["quality"] = QC_OPTIONS["quality"][2]
+
+                    if not qc_is_default(record):
+                        qc[name] = record
         except Exception:
             pass
         return qc
@@ -261,9 +341,10 @@ class Project:
         """Rewrite the whole sheet, rows in slide-list order.
 
         Rewriting rather than appending is what keeps the order matching the
-        panel and drops rows for slides that have been removed.
+        panel and drops rows for slides that have been removed. A row carries
+        every column, defaults included, so it reads on its own.
         """
-        rows = [(e.name, r["status"], r["comments"])
+        rows = [(e.name, *(r[key] for key, _, _ in QC_AXES), r["comments"])
                 for e in self.entries for r in [self.qc.get(e.name)] if r]
         if not rows and not os.path.exists(self.qc_path):
             return
@@ -272,33 +353,43 @@ class Project:
             writer.writerow(QC_COLUMNS)
             writer.writerows(rows)
 
-    def set_qc(self, name, status, comments):
+    def set_qc(self, name, record):
         """Record or clear one slide's QC, then rewrite the sheet.
 
-        The row is kept while anything is set, so a comment on its own is not
-        silently thrown away.
+        A slide gets a row only while something differs from the defaults or a
+        comment is written; setting everything back clears it.
         """
-        if status or comments:
-            self.qc[name] = {"status": status, "comments": comments}
-        else:
+        record = {**QC_EMPTY, **record}
+        if qc_is_default(record):
             self.qc.pop(name, None)
+        else:
+            self.qc[name] = record
         self.write_qc()
 
     def qc_record(self, name):
         return self.qc.get(name, QC_EMPTY)
 
-    def qc_status(self, name):
-        return self.qc_record(name)["status"]
+    def qc_tier(self, name, key):
+        return qc_tier(self.qc_record(name), key)
 
-    # -- ratings ------------------------------------------------------------
+    def has_comment(self, name):
+        return bool(self.qc_record(name).get("comments", "").strip())
 
-    def set_rated(self, name, rated):
-        """Flag a slide as having ratings. Kept in the manifest, not the sheet."""
-        self.rated.add(name) if rated else self.rated.discard(name)
+    # -- view rotation ------------------------------------------------------
+
+    def set_rotation(self, name, degrees):
+        """Remember how a slide is turned for viewing, in degrees clockwise.
+        Display only: ROIs and every other file stay in the slide's own
+        coordinates."""
+        degrees = round(float(degrees), 2) % 360
+        if degrees:
+            self.rotation[name] = degrees
+        else:
+            self.rotation.pop(name, None)
         self.save()
 
-    def is_rated(self, name):
-        return name in self.rated
+    def get_rotation(self, name):
+        return self.rotation.get(name, 0.0)
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -330,7 +421,14 @@ class Project:
             created=data.get("created"),
         )
         project.qc = project.read_qc()
-        project.rated = set(data.get("rated", []))
+        if "rotation_degrees" in data:
+            project.rotation = {k: float(v) % 360
+                                for k, v in data["rotation_degrees"].items()}
+        else:
+            # an earlier build stored quarter turns under "rotation"
+            project.rotation = {k: 90.0 * (int(v) % 4)
+                                for k, v in data.get("rotation", {}).items()}
+        project.manual_sources = dict(data.get("manual_sources", {}))
         return project
 
     def save(self):
@@ -341,7 +439,8 @@ class Project:
             "user": self.user,
             "created": self.created,
             "entries": [e.to_dict() for e in self.entries],
-            "rated": sorted(self.rated),
+            "rotation_degrees": dict(sorted(self.rotation.items())),
+            "manual_sources": dict(sorted(self.manual_sources.items())),
         }
         with open(self.manifest_path, "w") as fp:
             json.dump(data, fp, indent=2)
@@ -382,10 +481,14 @@ class Project:
             known[npz_path] = entry
             added.append(entry)
 
-        # a log whose archive is nowhere to be found cannot be listed
+        # a log whose archive is nowhere to be found cannot be listed. One whose
+        # archive was itself just rejected is not reported again: the archive's
+        # line already explains it, and "no matching .npz" would mislead
         matched = {e.name for e in self.entries}
+        rejected_npz = {os.path.splitext(os.path.basename(p))[0]
+                        for p, _ in rejected if p.endswith(".npz")}
         rejected += [(p, "no matching .npz") for n, p in log_paths.items()
-                     if n not in matched]
+                     if n not in matched and n not in rejected_npz]
 
         self.entries.sort(key=lambda e: e.name)
         self.save()
@@ -425,15 +528,17 @@ class Project:
     def remove_entries(self, entries):
         """Drop slides from the project, with the files the project owns.
 
-        Only the project's own files go: the annotation GeoJSON and the QC row.
-        The .npz and its log sit outside the project and are left alone.
+        Only the project's own files go: the annotation GeoJSON, the copied
+        manual annotation and the QC row. The .npz and its log sit outside the
+        project and are left alone.
         """
         for entry in list(entries):
             path = self.annotation_path(entry)
             if os.path.exists(path):
                 os.remove(path)
+            self.remove_manual(entry, save=False)
             self.qc.pop(entry.name, None)
-            self.rated.discard(entry.name)
+            self.rotation.pop(entry.name, None)
             if entry in self.entries:
                 self.entries.remove(entry)
 

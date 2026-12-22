@@ -418,7 +418,7 @@ class BrushController:
         # A slide with edits cannot be re-run: a run would replace the painted mask in
         # memory, and there is no sensible way to merge the two.  Discarding the edits
         # is the way back.
-        run_button = self.window.segmentation_dock.widget.run_button
+        run_button = self.window.segmentation_window.widget.run_button
         run_button.setEnabled(not modified)
         run_button.setToolTip("Discard the brush edits to re-run NEUSEG"
                               if modified else "")
