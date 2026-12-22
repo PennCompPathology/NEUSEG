@@ -74,6 +74,8 @@ import pdnl_sana.image
 import pdnl_sana.interpolate
 import pdnl_sana.logging
 
+from annotations import Vertex, Annotation, Polygon, ManualSeg
+
 # this runs as a script, so make sure its own folder is importable no matter
 # which directory it was launched from
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -124,6 +126,20 @@ FEATURE_CHANNELS = (("Nuclei Density", 0), ("Nuclei Size", 1))
 DEFAULT_HEATMAP_OPACITY = 50
 HEATMAP_LUT = (matplotlib.colormaps["Reds"](np.linspace(0, 1, 256))[:, :3]
                * 255).astype(np.uint8)
+HEATMAP_LUTS = {
+    # 0: (matplotlib.colormaps["Reds"](np.linspace(0, 1, 256))[:, :3]
+    #            * 255).astype(np.uint8),
+    # 1: (matplotlib.colormaps["Greens"](np.linspace(0, 1, 256))[:, :3]
+    #            * 255).astype(np.uint8),
+    0: np.vstack([np.zeros(256), np.arange(256), np.arange(256)]).astype(np.uint8).T,
+    #1: np.vstack([np.arange(256), np.zeros(256), np.arange(256)]).astype(np.uint8).T,
+    1: np.vstack([np.arange(256), np.arange(256), np.zeros(256)]).astype(np.uint8).T,
+}
+
+HEATMAP_LUTS_BYTES = {
+    0: HEATMAP_LUTS[0].tobytes(),
+    1: HEATMAP_LUTS[1].tobytes(),    
+}
 
 # the same ramp as a 256x1 image, for the on-canvas colour bar. The buffer has
 # to outlive the QImage, so it is kept here rather than built on each paint.
@@ -289,7 +305,7 @@ GMM_COLORMAP = LinearSegmentedColormap.from_list(
 
 # shown at the right-hand end of the navigation toolbar; keep in step with
 # keyPressEvent
-SHORTCUT_LEGEND = ("A / W  annotate \u00b7 ESC  cancel \u00b7 H  heatmap \u00b7 "
+SHORTCUT_LEGEND = ("A / W / K annotate \u00b7 ESC  cancel \u00b7 H  heatmap \u00b7 "
                    "D / S  density / size \u00b7 M  mask \u00b7 C  contours \u00b7 "
                    "B  brush \u00b7 R  manual ROIs \u00b7 Q  QC \u00b7 "
                    "< >  slide  ")
@@ -389,146 +405,6 @@ def entry_tooltip(entry, n_annotations, qc=prj.QC_EMPTY, manual=None):
               entry.npz_path]
     return "\n".join(lines)
 
-
-# ---------------------------------------------------------------------------
-# 1. Annotation
-# ---------------------------------------------------------------------------
-
-class Annotation:
-    """One ROI: a GM band, an adjacent/deep WM box, or both.
-
-    A GM ROI is bounded by four curves - the CSF/GM boundary, the GM/WM
-    boundary, and the two side walls joining their endpoints. A WM ROI is a
-    simple four-point polygon.
-    """
-
-    def __init__(self, is_gm, is_wm):
-        # CSF/GM boundary endpoints, and the contour they were sampled from
-        self.csf0 = None
-        self.csf1 = None
-        self.csf_poly = None
-        self.csf0_idx = None
-        self.csf1_idx = None
-
-        # GM/WM boundary endpoints, and the contour they were sampled from
-        self.wm0 = None
-        self.wm1 = None
-        self.wm_poly = None
-        self.wm0_idx = None
-        self.wm1_idx = None
-
-        # the two extra corners that close off a WM box
-        self.wm2 = None
-        self.wm3 = None
-
-        self.is_gm = is_gm
-        self.is_wm = is_wm
-        self.saved = False
-        self.done = False
-        self.name = ""
-
-    def save(self):
-        """Freeze the clicked points into the final ROI curves/polygons."""
-        self.saved = True
-
-        if self.is_gm:
-            self._build_gm_roi()
-            if self.is_wm:
-                self._build_adjacent_wm_roi()
-        else:
-            # deep WM: a plain quadrilateral through the four clicked corners
-            self.wm_roi = sana.geo.Polygon(
-                [self.wm0.x(), self.wm1.x(), self.wm2.x(), self.wm3.x()],
-                [self.wm0.y(), self.wm1.y(), self.wm2.y(), self.wm3.y()],
-            ).astype(float).connect()
-
-    def _boundary_curve(self, poly, i0, i1, p0, p1):
-        """Smooth the contour arc between two vertices.
-
-        Falls back to the straight chord when there is no contour to follow, or
-        when the polynomial fit fails (near-vertical or degenerate arcs).
-        """
-        if poly is None:
-            return sana.geo.Curve([p0.x(), p1.x()], [p0.y(), p1.y()]).astype(float)
-
-        arc = poly.slice_shortest(i0, i1).astype(float)
-        smoothed = sana.interpolate.fit_rotated_polynomial(arc, 3, 20)
-        if smoothed is None:
-            return poly[np.array([i0, i1])].to_curve()
-        return smoothed
-
-    def _build_gm_roi(self):
-        """Orient the four GM boundary curves into a consistent winding.
-
-        Downstream sampling assumes CSF runs left-to-right along the top, GM/WM
-        right-to-left along the bottom, and the walls run between them. The
-        curves are rotated flat, flipped into that order, then rotated back.
-        """
-        csf = self._boundary_curve(self.csf_poly, self.csf0_idx, self.csf1_idx,
-                                   self.csf0, self.csf1)
-        gm = self._boundary_curve(self.wm_poly, self.wm0_idx, self.wm1_idx,
-                                  self.wm0, self.wm1)
-
-        # side walls connecting the CSF endpoints to the GM/WM endpoints
-        s0 = sana.geo.curve_like(csf, [self.csf0.x(), self.wm0.x()],
-                                 [self.csf0.y(), self.wm0.y()]).astype(float)
-        s1 = sana.geo.curve_like(csf, [self.csf1.x(), self.wm1.x()],
-                                 [self.csf1.y(), self.wm1.y()]).astype(float)
-
-        ctr = sana.geo.point_like(csf, 0, 0)
-        curves = [csf, gm, s0, s1]
-
-        # rotate so the CSF boundary lies horizontal
-        angle = csf.get_angle()
-        [x.rotate(ctr, -angle) for x in curves]
-
-        # make sure CSF is above GM/WM, not below
-        if np.mean(csf[:, 1]) > np.mean(gm[:, 1]):
-            angle += 180
-            [x.rotate(ctr, 180) for x in curves]
-
-        # whichever wall sits further left is the left wall
-        if np.mean(s0[:, 0]) < np.mean(s1[:, 0]):
-            left, right = s0, s1
-        else:
-            left, right = s1, s0
-
-        # walk the ROI boundary consistently: CSF left-to-right, down the right
-        # wall, GM/WM right-to-left, up the left wall
-        if csf[0, 0] > csf[-1, 0]:
-            csf = csf[::-1]
-        if right[0, 1] > right[-1, 1]:
-            right = right[::-1]
-        if gm[0, 0] < gm[-1, 0]:
-            gm = gm[::-1]
-        if left[0, 1] < left[-1, 1]:
-            left = left[::-1]
-
-        [x.rotate(ctr, angle) for x in curves]
-
-        self.csf_gm_seg = csf
-        self.gm_wm_seg = gm
-        self.left_wall = left
-        self.right_wall = right
-
-    def _build_adjacent_wm_roi(self):
-        """Close the GM/WM boundary into a WM polygon with the two extra corners.
-
-        The corners can be given in either order, so both windings are built and
-        the one enclosing more area wins (the other self-intersects).
-        """
-        candidates = [
-            sana.geo.Polygon(
-                [*self.gm_wm_seg[:, 0], a.x(), b.x()],
-                [*self.gm_wm_seg[:, 1], a.y(), b.y()],
-            ).astype(float)
-            for a, b in ((self.wm2, self.wm3), (self.wm3, self.wm2))
-        ]
-        first, second = candidates
-        winner = first if first.get_area() > second.get_area() else second
-        self.wm_roi = winner.connect()
-
-
 # ---------------------------------------------------------------------------
 # 2. Canvas
 # ---------------------------------------------------------------------------
@@ -546,8 +422,11 @@ class Canvas(QLabel):
         self.poly = None            # contour the cursor is snapped to
         self.annotations = []
         self.current_annotation = None
-        self.radius = 4
+        self.radius = 5
+        self.vertex_radius = 10
         self.scale_factor = 1.0
+        self.min_hover_distance = 30 + self.vertex_radius
+
         self.mask = mask            # combined tissue/WM mask, values 0/1/2
         self.gm_polys = []
         self.highlight = None       # set from the GMM window's hover
@@ -740,6 +619,45 @@ class Canvas(QLabel):
                     a.done = (attr == "wm3")
                     break
 
+        elif a.is_polygon:
+            a.add_vertex(self.point)
+
+        elif a.is_seg:
+            if a.csf0 is None:
+                a.csf0 = Vertex(self.point)
+            elif a.csf1 is None:
+                a.csf1 = Vertex(self.point)
+            elif a.csf2 is None:
+                a.csf2 = Vertex(self.point)
+            elif a.wm0 is None:
+                a.wm0 = Vertex(self.point)
+            elif a.wm1 is None:
+                a.wm1 = Vertex(self.point)
+            elif a.wm2 is None:
+                a.wm2 = Vertex(self.point)
+                a.done = True
+
+        self.update()
+
+    def check_hovered_vertices(self, p):
+        poly_dists = []
+        poly_idxs = []
+        polys = []
+        for a in self.annotations:
+            if a.is_polygon or a.is_seg:
+                for v in a.vertices:
+                    v.is_hovered = False
+                a.is_hovered = False
+                distances = [v.distance_to(p) for v in a.vertices]
+                poly_dists.append(np.min(distances))
+                poly_idxs.append(np.argmin(distances))
+                polys.append(a)
+        if len(polys) == 0:
+            return
+        if np.min(poly_dists) < self.min_hover_distance:
+            idx = np.argmin(poly_dists)
+            polys[idx].vertices[poly_idxs[idx]].is_hovered = True
+            polys[idx].is_hovered = True
         self.update()
 
     # -- drawing primitives -------------------------------------------------
@@ -923,30 +841,67 @@ class Canvas(QLabel):
         if a.is_wm:
             self.draw_curve(qp, a.wm_roi)
             self.draw_text(qp, *a.wm_roi.get_centroid(), a.name)
+        if a.is_polygon:
+            self.draw_curve(qp, a.roi)
+            for v in a.vertices:
+                v.draw(qp, self.scale_factor, self.vertex_radius)
+            self.draw_text(qp, *a.roi.get_centroid(), a.name)
+        if a.is_seg:
+            roi = sana.geo.polygon_like(a.csf_gm_seg, *np.concatenate(
+                [a.csf_gm_seg, a.right_wall, a.gm_wm_seg, a.left_wall], axis=0).T)
+            self.draw_curve(qp, roi)
+            for v in a.vertices:
+                v.draw(qp, self.scale_factor, self.vertex_radius)
+            self.draw_text(qp, *roi.get_centroid(), a.name)
 
     def _draw_pending_annotation(self, qp, a):
-        for p in (a.csf0, a.csf1, a.wm0, a.wm1, a.wm2, a.wm3):
-            self.draw_circle(qp, p)
+        if a.is_gm:
+            for p in (a.csf0, a.csf1, a.wm0, a.wm1, a.wm2, a.wm3):
+                self.draw_circle(qp, p)
 
-        # the two side walls
-        self.draw_line(qp, a.csf0, a.wm0)
-        self.draw_line(qp, a.csf1, a.wm1)
+            # the two side walls
+            self.draw_line(qp, a.csf0, a.wm0)
+            self.draw_line(qp, a.csf1, a.wm1)
 
-        # CSF and GM/WM boundaries follow a contour when one was snapped to
-        if a.csf_poly is not None:
-            self.draw_arc(qp, a.csf_poly, a.csf0_idx, a.csf1_idx)
-        else:
-            self.draw_line(qp, a.csf0, a.csf1)
+            # CSF and GM/WM boundaries follow a contour when one was snapped to
+            if a.csf_poly is not None:
+                self.draw_arc(qp, a.csf_poly, a.csf0_idx, a.csf1_idx)
+            else:
+                self.draw_line(qp, a.csf0, a.csf1)
 
-        if a.is_gm and a.wm_poly is not None:
-            self.draw_arc(qp, a.wm_poly, a.wm0_idx, a.wm1_idx)
-        else:
-            self.draw_line(qp, a.wm0, a.wm1)
+            if a.is_gm and a.wm_poly is not None:
+                self.draw_arc(qp, a.wm_poly, a.wm0_idx, a.wm1_idx)
+            else:
+                self.draw_line(qp, a.wm0, a.wm1)
+                
+            # the WM box corners
+            self.draw_line(qp, a.wm1, a.wm2)
+            self.draw_line(qp, a.wm2, a.wm3)
+            self.draw_line(qp, a.wm3, a.wm0)
 
-        # the WM box corners
-        self.draw_line(qp, a.wm1, a.wm2)
-        self.draw_line(qp, a.wm2, a.wm3)
-        self.draw_line(qp, a.wm3, a.wm0)
+        elif a.is_wm:
+            a.draw(qp, self.scale_factor)
+
+        elif a.is_polygon:
+            if len(a.vertices) > 0:
+                self.draw_line(qp, a.vertices[0].pos, self.point)
+                self.draw_line(qp, a.vertices[-1].pos, self.point)
+            a.draw(qp, self.scale_factor)
+
+        elif a.is_seg:
+            a.draw(qp, self.scale_factor)
+            if a.csf0 is None:
+                pass
+            elif a.csf1 is None:
+                pass
+            elif a.csf2 is None:
+                a.draw_bezier(a.csf0.pos, a.csf1.pos, self.point, qp, self.scale_factor)
+            elif a.wm0 is None:
+                self.draw_line(qp, a.csf1.pos, self.point)
+            elif a.wm1 is None:
+                self.draw_line(qp, a.csf0.pos, self.point)
+            elif a.wm2 is None:
+                a.draw_bezier(a.wm0.pos, a.wm1.pos, self.point, qp, self.scale_factor)
 
     def _draw_rubber_band(self, qp, a):
         """Draw the edge that follows the cursor for the next unplaced point."""
@@ -1076,6 +1031,8 @@ class Canvas(QLabel):
         qp.drawText(QRect(x, y + 3, w, 15), Qt.AlignmentFlag.AlignHCenter, title)
 
         ramp = QRect(x + 10, y + 21, w - 20, 9)
+        # qp.drawImage(ramp, QImage(HEATMAP_LUT_BYTES, 256, 1, 3 * 256,
+        #                           QImage.Format.Format_RGB888))
         qp.drawImage(ramp, QImage(HEATMAP_LUT_BYTES, 256, 1, 3 * 256,
                                   QImage.Format.Format_RGB888))
         qp.setPen(QColor("#777777"))
@@ -1104,11 +1061,12 @@ class Canvas(QLabel):
         # under your own ROIs, which are the ones you are working on
         self.draw_manual_annotations(qp)
 
-        qp.setPen(QPen(Qt.green, self.radius))
+        self.default_pen_color = Qt.green
+        qp.setPen(QPen(self.default_pen_color, self.radius))
         qp.setBrush(Qt.black)
 
         for i, annotation in enumerate(self.annotations):
-            self.draw_annotation(qp, annotation, selected=i in self.selected)
+            self.draw_annotation(qp, annotation, selected=i in self.selected)        
 
         # the cursor shape is the mode indicator: the green ring means a click
         # will place a control point, the crosshair means you are only looking
@@ -1169,6 +1127,7 @@ class SlideAnnotator(QMainWindow):
         self.slide_entry = None
         self.slide_name = None
         self.slide_idx = None
+        self.dragging_vertex = False
 
         # drives the progress bar between the worker's stage reports
         self.progress_timer = QTimer(self)
@@ -1344,7 +1303,9 @@ class SlideAnnotator(QMainWindow):
         self.toggle_mouse_tracking(
             self.is_annotating
             or getattr(getattr(self, "brush", None), "active", False)
-            or (self.gmm_window is not None and self.gmm_window.isVisible()))
+            or (self.gmm_window is not None and self.gmm_window.isVisible())
+            or True
+        )
 
     def eventFilter(self, obj, event):
         """Let the hotkeys fire from anywhere in the main window.
@@ -1400,7 +1361,8 @@ class SlideAnnotator(QMainWindow):
         # it works whether or not shift is held
         shortcuts = {
             Qt.Key_A: self.start_annotating_gm,
-            Qt.Key_W: self.start_annotating_wm,
+            Qt.Key_W: self.start_annotating_polygon,
+            Qt.Key_K: self.start_annotating_seg,
             Qt.Key_H: self.toggle_heatmap,
             Qt.Key_M: self.toggle_mask,
             Qt.Key_C: self.toggle_contours,
@@ -1440,7 +1402,7 @@ class SlideAnnotator(QMainWindow):
         self.current_saving_annotation = self.canvas.current_annotation
         self.toggle_is_annotating(False)
 
-        if not self.do_ask_name:
+        if not self.do_ask_name and not self.current_saving_annotation.is_polygon:
             prefix = "GM" if self.current_saving_annotation.is_gm else "WM"
             self.confirm_save_current_annotation(
                 f"{prefix}_{len(self.canvas.annotations)}")
@@ -1476,6 +1438,10 @@ class SlideAnnotator(QMainWindow):
         self.canvas.annotations.append(self.current_saving_annotation)
         self.save_annotations()
 
+        loc, size = self.current_saving_annotation.roi.bounding_box()
+        ctr = loc + size // 2
+        self.zoom_to_pos(*ctr)
+
         self.current_saving_annotation = None
         self.canvas.current_annotation = None
         self.refresh_roi_list()
@@ -1495,8 +1461,12 @@ class SlideAnnotator(QMainWindow):
 
     def annotation_attributes(self):
         """Provenance stamped onto every ROI: who drew it, and when."""
-        return {"author": self.project.user,
-                "created": datetime.datetime.now().isoformat(timespec="seconds")}
+        attr = {
+            "author": self.project.user,
+            "created": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        return attr
+                
 
     def save_annotations(self):
         """Write every saved ROI out as GeoJSON.
@@ -1517,6 +1487,24 @@ class SlideAnnotator(QMainWindow):
             if a.is_wm:
                 annotations.append(
                     a.wm_roi.to_annotation(class_name="ROI", annotation_name=a.name, attributes=attributes))
+            if a.is_polygon:
+                annotations.append(
+                    a.roi.to_annotation(class_name="ROI", annotation_name=a.name, attributes=attributes))
+            if a.is_seg:
+                csf_attributes = self.annotation_attributes()
+                csf_attributes['CP0'] = [a.csf0.pos.x(), a.csf0.pos.y()]
+                csf_attributes['CP1'] = [a.csf1.pos.x(), a.csf1.pos.y()]
+                csf_attributes['CP2'] = [a.csf2.pos.x(), a.csf2.pos.y()]
+                gm_attributes = self.annotation_attributes()
+                gm_attributes['CP0'] = [a.wm0.pos.x(), a.wm0.pos.y()]
+                gm_attributes['CP1'] = [a.wm1.pos.x(), a.wm1.pos.y()]
+                gm_attributes['CP2'] = [a.wm2.pos.x(), a.wm2.pos.y()]
+                annotations += [
+                    a.csf_gm_seg.to_annotation(class_name="CSF", annotation_name=a.name, attributes=csf_attributes),
+                    a.right_wall.to_annotation(class_name="R", annotation_name=a.name, attributes=attributes),
+                    a.gm_wm_seg.to_annotation(class_name="GM", annotation_name=a.name, attributes=gm_attributes),
+                    a.left_wall.to_annotation(class_name="L", annotation_name=a.name, attributes=attributes),
+                ]
 
         write_annotations(self.annotation_path(), annotations)
 
@@ -1532,26 +1520,41 @@ class SlideAnnotator(QMainWindow):
         for name in dict.fromkeys(x.annotation_name for x in annotations):
             parts = {x.class_name: x for x in annotations
                      if x.annotation_name == name}
-
-            annotation = Annotation(is_gm=False, is_wm=False)
-            annotation.name = name
-            annotation.saved = True
-
             # a GM ROI needs all four boundary curves to be reconstructable
             if all(k in parts for k in ("CSF", "R", "GM", "L")):
-                annotation.is_gm = True
+                if 'CP0' in parts['CSF'].attributes:
+                    annotation = ManualSeg()
+                    annotation.csf0 = Vertex(QPoint(*parts['CSF'].attributes['CP0']))
+                    annotation.csf1 = Vertex(QPoint(*parts['CSF'].attributes['CP1']))
+                    annotation.csf2 = Vertex(QPoint(*parts['CSF'].attributes['CP2']))
+                    annotation.wm0 = Vertex(QPoint(*parts['GM'].attributes['CP0']))
+                    annotation.wm1 = Vertex(QPoint(*parts['GM'].attributes['CP1']))
+                    annotation.wm2 = Vertex(QPoint(*parts['GM'].attributes['CP2']))
+                    annotation.set_vertices()
+                    annotation.save()
+                else:
+                    annotation = Annotation(is_gm=True, is_wm=False)
                 annotation.csf_gm_seg = parts["CSF"].to_curve()
                 annotation.right_wall = parts["R"].to_curve()
                 annotation.gm_wm_seg = parts["GM"].to_curve()
                 annotation.left_wall = parts["L"].to_curve()
 
             if "ROI" in parts:
-                annotation.is_wm = True
-                annotation.wm_roi = parts["ROI"].to_polygon()
+                annotation = Polygon()
+                annotation.name = name
+                annotation.saved = True
+                annotation.roi = parts["ROI"].to_polygon()
+                for xy in annotation.roi.astype(float):                
+                    annotation.add_vertex(QPoint(*xy))
+                
+            annotation.name = name
+            annotation.saved = True
+
 
             self.canvas.annotations.append(annotation)
 
         self.refresh_roi_list()
+        self.update_mouse_tracking()
         self.canvas.update()
 
     # -- mouse handling -----------------------------------------------------
@@ -1595,7 +1598,7 @@ class SlideAnnotator(QMainWindow):
         restricted; deep WM is drawn corner by corner and needs the freedom.
         """
         a = self.canvas.current_annotation
-        if not (self.is_annotating and a is not None and a.is_gm):
+        if not (self.toggle_is_annotating and a is not None and a.is_gm):
             return True
         if self.gm_bool is None:
             return True
@@ -1652,8 +1655,21 @@ class SlideAnnotator(QMainWindow):
         if not self.cursor_tracking and not event.buttons():
             return
 
+        if not self.dragging_vertex:
+            self.canvas.check_hovered_vertices(p)
+
         if self.brush.move(p):
             return
+
+        if self.dragging_vertex:
+            for a in self.canvas.annotations:
+                if a.is_hovered:
+                    for v in a.vertices:
+                        if v.is_hovered:
+                            v.set_pos(QPointF(*p))
+                            a.save()
+                    self.canvas.update()
+                    return
 
         # the cursor itself now shows the location, so the GMM window's marker
         # would just be a second crosshair left behind
@@ -1692,11 +1708,18 @@ class SlideAnnotator(QMainWindow):
             if a.wm3 is None:
                 self.snap_inside_wm(p)
             return
+        elif a.is_polygon:
+            pass
+        elif a.is_seg:
+            pass
         else:
             return
 
-        force_snap = (a.wm0 is None and a.csf0 is not None) or \
-                     (a.csf1 is not None and a.wm1 is None)
+        if a.is_gm:
+            force_snap = (a.wm0 is None and a.csf0 is not None) or \
+                        (a.csf1 is not None and a.wm1 is None)
+        else:
+            force_snap = False
         if self.annotation_dock.widget.snap_to_seg.isChecked() or force_snap:
             self.snap_to_nearest_vertex(p, available_polys)
         else:
@@ -1723,13 +1746,25 @@ class SlideAnnotator(QMainWindow):
         idx = idxs[poly_idx]
         self.set_cursor_point(poly[idx], idx=idx, poly=poly)
 
-    # TODO: add click/drag logic for 4 control points
     def mousePressEvent(self, event):
         # the middle button always drags the slide, whatever mode is on
         if event.button() == Qt.MiddleButton and self.pointer_on_slide(event):
             return self.start_pan(event)
         if event.button() != Qt.LeftButton:
-            return
+            if not self.canvas.current_annotation is None and self.canvas.current_annotation.is_polygon:
+                if len(self.canvas.current_annotation.vertices) < 2:
+                    return
+
+                self.canvas.select_point()
+                self.save_current_annotation()
+
+        # if mouse is overlapping with a vertex, allow user to move it around
+        for a in self.canvas.annotations:
+            if a.is_hovered:
+                for v in a.vertices:
+                    if v.is_hovered:
+                        self.dragging_vertex = True
+                return
 
         # with nothing to place, a left-drag moves the slide - from the grey
         # margin too, so it can be pulled back into view
@@ -1761,7 +1796,9 @@ class SlideAnnotator(QMainWindow):
                 Qt.ArrowCursor if self.cursor_tracking else Qt.OpenHandCursor)
             return
         if event.button() == Qt.LeftButton:
+            self.dragging_vertex = False            
             self.brush.release()
+            self.save_annotations()            
 
     # -- slide discovery and loading ----------------------------------------
 
@@ -2125,6 +2162,7 @@ class SlideAnnotator(QMainWindow):
         """
         feature = self.feature_channel_image(channel)
         norm = np.clip((feature - lo) / (hi - lo), 0.0, 1.0)
+        #colour = HEATMAP_LUTS[channel][np.rint(255 * norm).astype(np.uint8)]
         colour = HEATMAP_LUT[np.rint(255 * norm).astype(np.uint8)]
 
         return self.blend(base, colour, np.squeeze(self.tissue_mask.img) > 0, opacity)
@@ -2150,12 +2188,19 @@ class SlideAnnotator(QMainWindow):
 
         if widget.show_heatmap.isChecked():
             channel = widget.feature_combo.currentIndex()
+            # for channel in range(2):
+            #     lo, hi = self.feature_window(channel)
+            #     image = self.heatmap_layer(image, widget.heatmap_alpha.slider.value() / 100,
+            #                             channel, lo, hi)
+            #     # the on-canvas key names what is being shown
+            #     self.canvas.heatmap_legend = (FEATURE_CHANNELS[channel][0],
+            #                                 f"{lo:.4g}", f"{hi:.4g}")
             lo, hi = self.feature_window(channel)
             image = self.heatmap_layer(image, widget.heatmap_alpha.slider.value() / 100,
-                                       channel, lo, hi)
+                                    channel, lo, hi)
             # the on-canvas key names what is being shown
             self.canvas.heatmap_legend = (FEATURE_CHANNELS[channel][0],
-                                          f"{lo:.4g}", f"{hi:.4g}")
+                                        f"{lo:.4g}", f"{hi:.4g}")
         else:
             self.canvas.heatmap_legend = None
 
@@ -2322,6 +2367,18 @@ class SlideAnnotator(QMainWindow):
     def set_scale_factor(self, scale_factor):
         self.scale_factor = scale_factor
         self.resize_frame()
+
+    def zoom_to_pos(self, x, y):
+        self.set_scale_factor(1.8)
+        slide_w, slide_h = self.source_frame.size()[:2]
+
+        # doc length = max - min + pagestep
+        x_pct = x / slide_w
+        y_pct = y / slide_h
+        hsb = self.scroll_area.horizontalScrollBar()
+        hsb.setValue((hsb.maximum() - hsb.minimum() + hsb.pageStep()) * x_pct - hsb.pageStep()/2)
+        vsb = self.scroll_area.verticalScrollBar()
+        vsb.setValue((vsb.maximum() - vsb.minimum() + vsb.pageStep()) * y_pct - vsb.pageStep()/2)
 
     def zoom_in(self):
         self.set_scale_factor(self.scale_factor * ZOOM_STEP)
@@ -2566,7 +2623,8 @@ class SlideAnnotator(QMainWindow):
 
         annotation = self.annotation_dock.widget
         annotation.annotate_gm_button.pressed.connect(self.start_annotating_gm)
-        annotation.annotate_wm_button.pressed.connect(self.start_annotating_wm)
+        annotation.annotate_wm_button.pressed.connect(self.start_annotating_polygon)
+        annotation.annotate_seg_button.pressed.connect(self.start_annotating_seg)
         annotation.snap_to_seg.stateChanged.connect(self.plot_curves)
         annotation.roi_list.itemSelectionChanged.connect(self.select_rois)
         annotation.delete_roi_button.pressed.connect(self.delete_selected_rois)
@@ -3202,9 +3260,15 @@ class SlideAnnotator(QMainWindow):
         self.canvas.gm_width = self.annotation_dock.widget.gm_width_spinbox.value()
         self.toggle_is_annotating(True)
 
-    def start_annotating_wm(self):
-        self.brush.set_active(False)
+    def start_annotating_polygon(self):
+        self.brush.set_active(False)        
         self.canvas.current_annotation = Annotation(is_gm=False, is_wm=True)
+        self.canvas.current_annotation = Polygon()
+        self.toggle_is_annotating(True)
+
+    def start_annotating_seg(self):
+        self.brush.set_active(False)        
+        self.canvas.current_annotation = ManualSeg()
         self.toggle_is_annotating(True)
 
     # -- running NEUSEG -----------------------------------------------------
@@ -4820,6 +4884,9 @@ class AnnotationWidget(QWidget):
 
         self.annotate_wm_button = QPushButton("Annotate Deep WM")
         self.wm_layout.addWidget(self.annotate_wm_button)
+
+        self.annotate_seg_button = QPushButton("Annotate Manual Seg")
+        self.layout.addWidget(self.annotate_seg_button)
 
         self.snap_to_seg = QCheckBox("Snap to Segmentations?")
         self.snap_to_seg.setChecked(True)
