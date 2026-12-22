@@ -3053,12 +3053,16 @@ class SlideAnnotator(QMainWindow):
             self.load_slide(min(rows[0], len(self.project.entries) - 1))
 
     def add_slides(self):
-        """Import through the file chooser; dropping files does the same thing."""
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, caption="Import slide archives",
-            filter="Slide data (*.npz *.pkl)")
-        if paths:
-            self.import_paths(paths)
+        """Import every slide under a chosen folder.
+
+        A folder, not files: slides usually sit in a cohort tree, and the
+        folder is searched all the way down for .npz / _log.pkl pairs.
+        Single files can still be dropped onto the list.
+        """
+        path = QFileDialog.getExistingDirectory(
+            self, caption="Choose a folder of NEUSEG results")
+        if path:
+            self.import_paths([path])
 
     def import_paths(self, paths):
         """Add chosen or dropped paths, then say what could not be imported."""
