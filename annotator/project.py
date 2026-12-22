@@ -174,6 +174,10 @@ def collect_slide_paths(paths):
             files.append(path)
 
     for path in files:
+        # hidden files (.DS_Store, macOS "._" resource forks on external
+        # drives) are never slides, so they are not worth reporting
+        if os.path.basename(path).startswith("."):
+            continue
         if path.endswith(LOG_SUFFIX):
             # keyed by slide name so it can be matched to its archive below
             log_paths[os.path.basename(path)[:-len(LOG_SUFFIX)]] = path

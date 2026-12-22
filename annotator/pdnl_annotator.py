@@ -1387,6 +1387,10 @@ class SlideAnnotator(QMainWindow):
             if self.brush.active:
                 self.brush.set_active(False)
                 return True
+            # with nothing being drawn, Esc leaves a zoomed-in ROI view
+            if self.canvas.current_annotation is None and self.saved_view is not None:
+                self.restore_view()
+                return True
             self.toggle_is_annotating(False)
             self.canvas.current_annotation = None
             return True
@@ -1403,7 +1407,7 @@ class SlideAnnotator(QMainWindow):
         self.toggle_is_annotating(False)
 
         if not self.do_ask_name and not self.current_saving_annotation.is_polygon:
-            prefix = "GM" if self.current_saving_annotation.is_gm else "WM"
+            prefix = roi_kind(self.current_saving_annotation)
             self.confirm_save_current_annotation(
                 f"{prefix}_{len(self.canvas.annotations)}")
             return
@@ -1438,9 +1442,7 @@ class SlideAnnotator(QMainWindow):
         self.canvas.annotations.append(self.current_saving_annotation)
         self.save_annotations()
 
-        loc, size = self.current_saving_annotation.roi.bounding_box()
-        ctr = loc + size // 2
-        self.zoom_to_pos(*ctr)
+        self.zoom_to_annotation(self.current_saving_annotation)
 
         self.current_saving_annotation = None
         self.canvas.current_annotation = None
@@ -1478,11 +1480,14 @@ class SlideAnnotator(QMainWindow):
         annotations = []
         for a in self.canvas.annotations:
             if a.is_gm:
+                # "type" says how the four curves were made: snapped onto the
+                # NEUSEG contours here, vs placed by hand in a ManualSeg below
+                gm_attributes = {**attributes, "type": "neuseg"}
                 annotations += [
-                    a.csf_gm_seg.to_annotation(class_name="CSF", annotation_name=a.name, attributes=attributes),
-                    a.right_wall.to_annotation(class_name="R", annotation_name=a.name, attributes=attributes),
-                    a.gm_wm_seg.to_annotation(class_name="GM", annotation_name=a.name, attributes=attributes),
-                    a.left_wall.to_annotation(class_name="L", annotation_name=a.name, attributes=attributes),
+                    a.csf_gm_seg.to_annotation(class_name="CSF", annotation_name=a.name, attributes=gm_attributes),
+                    a.right_wall.to_annotation(class_name="R", annotation_name=a.name, attributes=gm_attributes),
+                    a.gm_wm_seg.to_annotation(class_name="GM", annotation_name=a.name, attributes=gm_attributes),
+                    a.left_wall.to_annotation(class_name="L", annotation_name=a.name, attributes=gm_attributes),
                 ]
             if a.is_wm:
                 annotations.append(
@@ -1491,19 +1496,20 @@ class SlideAnnotator(QMainWindow):
                 annotations.append(
                     a.roi.to_annotation(class_name="ROI", annotation_name=a.name, attributes=attributes))
             if a.is_seg:
-                csf_attributes = self.annotation_attributes()
+                seg_attributes = {**attributes, "type": "manual_seg"}
+                csf_attributes = dict(seg_attributes)
                 csf_attributes['CP0'] = [a.csf0.pos.x(), a.csf0.pos.y()]
                 csf_attributes['CP1'] = [a.csf1.pos.x(), a.csf1.pos.y()]
                 csf_attributes['CP2'] = [a.csf2.pos.x(), a.csf2.pos.y()]
-                gm_attributes = self.annotation_attributes()
+                gm_attributes = dict(seg_attributes)
                 gm_attributes['CP0'] = [a.wm0.pos.x(), a.wm0.pos.y()]
                 gm_attributes['CP1'] = [a.wm1.pos.x(), a.wm1.pos.y()]
                 gm_attributes['CP2'] = [a.wm2.pos.x(), a.wm2.pos.y()]
                 annotations += [
                     a.csf_gm_seg.to_annotation(class_name="CSF", annotation_name=a.name, attributes=csf_attributes),
-                    a.right_wall.to_annotation(class_name="R", annotation_name=a.name, attributes=attributes),
+                    a.right_wall.to_annotation(class_name="R", annotation_name=a.name, attributes=seg_attributes),
                     a.gm_wm_seg.to_annotation(class_name="GM", annotation_name=a.name, attributes=gm_attributes),
-                    a.left_wall.to_annotation(class_name="L", annotation_name=a.name, attributes=attributes),
+                    a.left_wall.to_annotation(class_name="L", annotation_name=a.name, attributes=seg_attributes),
                 ]
 
         write_annotations(self.annotation_path(), annotations)
@@ -1522,7 +1528,11 @@ class SlideAnnotator(QMainWindow):
                      if x.annotation_name == name}
             # a GM ROI needs all four boundary curves to be reconstructable
             if all(k in parts for k in ("CSF", "R", "GM", "L")):
-                if 'CP0' in parts['CSF'].attributes:
+                # the "type" tag decides; files saved before it existed only
+                # tell a ManualSeg apart by its control points
+                csf_attributes = parts['CSF'].attributes or {}
+                seg_type = csf_attributes.get('type')
+                if seg_type == 'manual_seg' or (seg_type is None and 'CP0' in csf_attributes):
                     annotation = ManualSeg()
                     annotation.csf0 = Vertex(QPoint(*parts['CSF'].attributes['CP0']))
                     annotation.csf1 = Vertex(QPoint(*parts['CSF'].attributes['CP1']))
@@ -1901,6 +1911,7 @@ class SlideAnnotator(QMainWindow):
 
     def load_slide(self, idx):
         self.save_rotation()
+        self.saved_view = None          # a view to go back to is per slide
         if idx < 0 or idx >= len(self.slide_names):
             return self.error_dialog("Slide index out of bounds")
 
@@ -2368,17 +2379,68 @@ class SlideAnnotator(QMainWindow):
         self.scale_factor = scale_factor
         self.resize_frame()
 
-    def zoom_to_pos(self, x, y):
-        self.set_scale_factor(1.8)
-        slide_w, slide_h = self.source_frame.size()[:2]
+    def zoom_to_pos(self, x, y, rotation=None):
+        """Zoom in on a slide point and centre it in the view, first turning
+        the view to rotation degrees if one is given.
 
-        # doc length = max - min + pagestep
-        x_pct = x / slide_w
-        y_pct = y / slide_h
-        hsb = self.scroll_area.horizontalScrollBar()
-        hsb.setValue((hsb.maximum() - hsb.minimum() + hsb.pageStep()) * x_pct - hsb.pageStep()/2)
-        vsb = self.scroll_area.verticalScrollBar()
-        vsb.setValue((vsb.maximum() - vsb.minimum() + vsb.pageStep()) * y_pct - vsb.pageStep()/2)
+        The view from before is kept, so Esc can go back to it. Jumping again
+        from one ROI to the next keeps the first one, so Esc always returns to
+        where you started. A turn made here is a temporary view and is not
+        saved as the slide's rotation.
+        """
+        if self.saved_view is None:
+            self.saved_view = self.current_view()
+        self.set_scale_factor(1.8)
+        if rotation is not None:
+            self.set_view_rotation(rotation, persist=False)
+        self.centre_on(x, y)
+
+    def zoom_to_annotation(self, annotation):
+        """Zoom in on an ROI, turned upright if it is a GM strip."""
+        ctr = roi_centre(annotation)
+        if ctr is not None:
+            self.zoom_to_pos(*ctr, rotation=upright_rotation(annotation))
+
+    def zoom_to_roi(self, item):
+        """Double-click in the ROI list: jump to that ROI."""
+        row = self.annotation_dock.widget.roi_list.row(item)
+        if 0 <= row < len(self.canvas.annotations):
+            self.zoom_to_annotation(self.canvas.annotations[row])
+
+    def current_view(self):
+        """Zoom, angle and the slide point in the middle of the view."""
+        viewport = self.scroll_area.viewport()
+        middle = QPointF(self.canvas.mapFrom(viewport, viewport.rect().center()))
+        inverse, _ = self.canvas.image_transform().inverted()
+        p = inverse.map(middle)
+        return (self.scale_factor, self.canvas.rotation,
+                p.x() / self.scale_factor, p.y() / self.scale_factor)
+
+    def restore_view(self):
+        """Go back to the view from before the last jump to an ROI."""
+        view, self.saved_view = self.saved_view, None
+        if view is None or self.source_frame is None:
+            return
+        scale, rotation, x, y = view
+        self.set_scale_factor(scale)
+        self.set_view_rotation(rotation)
+        self.centre_on(x, y)
+        self.zoom_in_action.setEnabled(True)
+        self.zoom_out_action.setEnabled(True)
+
+    def centre_on(self, x, y):
+        """Scroll so a slide point (unzoomed pixels) is in the middle.
+
+        Goes through the canvas transform, so the point lands in the middle
+        whatever angle the slide is shown at.
+        """
+        viewport = self.scroll_area.viewport()
+        target = self.canvas.image_transform().map(
+            QPointF(x * self.scale_factor, y * self.scale_factor))
+        self.scroll_area.horizontalScrollBar().setValue(
+            round(target.x() - viewport.width() / 2))
+        self.scroll_area.verticalScrollBar().setValue(
+            round(target.y() - viewport.height() / 2))
 
     def zoom_in(self):
         self.set_scale_factor(self.scale_factor * ZOOM_STEP)
@@ -2467,7 +2529,7 @@ class SlideAnnotator(QMainWindow):
         self.set_view_rotation(0.0 if degrees is None
                                else self.canvas.rotation + degrees)
 
-    def set_view_rotation(self, degrees):
+    def set_view_rotation(self, degrees, persist=True):
         """Show the slide turned to an angle, keeping the middle of the view
         on the same spot of tissue.
 
@@ -2513,6 +2575,8 @@ class SlideAnnotator(QMainWindow):
                                 anchor)
 
         self.sync_rotation_controls()
+        if not persist:
+            return
         # tied to this slide now, so a switch before the timer fires cannot
         # write the angle onto the next one
         self.pending_rotation = (self.project, self.slide_name, degrees)
@@ -2627,6 +2691,7 @@ class SlideAnnotator(QMainWindow):
         annotation.annotate_seg_button.pressed.connect(self.start_annotating_seg)
         annotation.snap_to_seg.stateChanged.connect(self.plot_curves)
         annotation.roi_list.itemSelectionChanged.connect(self.select_rois)
+        annotation.roi_list.itemDoubleClicked.connect(self.zoom_to_roi)
         annotation.delete_roi_button.pressed.connect(self.delete_selected_rois)
 
         segmentation = self.segmentation_window.widget
@@ -2668,6 +2733,7 @@ class SlideAnnotator(QMainWindow):
 
         self.pending_rotation = None
         self.rotation_anchor = None     # see set_view_rotation
+        self.saved_view = None          # see zoom_to_pos and restore_view
         self.rotation_save_timer = QTimer(self)
         self.rotation_save_timer.setSingleShot(True)
         self.rotation_save_timer.setInterval(ROTATION_SAVE_DELAY_MS)
@@ -2978,7 +3044,7 @@ class SlideAnnotator(QMainWindow):
         roi_list.blockSignals(True)
         roi_list.clear()
         for a in self.canvas.annotations:
-            kind = "GM" if a.is_gm else "WM"
+            kind = roi_kind(a)
             roi_list.addItem(f"{a.name}    ({kind})")
         roi_list.blockSignals(False)
 
@@ -3004,7 +3070,7 @@ class SlideAnnotator(QMainWindow):
         """
         for i, a in enumerate(self.canvas.annotations):
             if AUTO_ROI_NAME.match(a.name):
-                a.name = f"{'GM' if a.is_gm else 'WM'}_{i}"
+                a.name = f"{roi_kind(a)}_{i}"
 
     def delete_selected_rois(self):
         """Remove the picked ROIs, renumber the rest, and rewrite the file."""
@@ -3138,7 +3204,7 @@ class SlideAnnotator(QMainWindow):
         if added:
             QTimer.singleShot(0, self.fit_project_panel)
 
-        if rejected:
+        if added or rejected:
             ImportReportDialog(added, rejected, self).exec()
 
         # jump straight into the first slide if nothing was loaded yet
@@ -3811,41 +3877,50 @@ class ProjectWidget(QWidget):
 
 
 class ImportReportDialog(QDialog):
-    """What an import skipped, and why: one row per file, sortable.
+    """What an import brought in, then what it skipped and why.
 
-    A table rather than a message box, since a dropped cohort folder can skip
-    dozens of files and the reasons are long enough to wrap badly.
+    Tables rather than a message box, since a dropped cohort folder can bring
+    in or skip dozens of files and the reasons are long enough to wrap badly.
     """
 
     def __init__(self, added, rejected, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Import")
-        self.resize(900, 380)
+        self.resize(900, 520 if added and rejected else 380)
         layout = QVBoxLayout()
         self.setLayout(layout)
 
-        heading = QLabel(f"Imported <b>{len(added)}</b> slide(s). "
-                         f"Skipped <b>{len(rejected)}</b> file(s):")
-        layout.addWidget(heading)
+        # imported slides, with the log each was paired with. A slide with no
+        # log loads but has no scale, so that is said in the row
+        layout.addWidget(QLabel(f"Imported <b>{len(added)}</b> slide(s)"
+                                + (":" if added else ".")))
+        if added:
+            table = self.make_table(["Slide", "Archive", "Log"])
+            for entry in sorted(added, key=lambda e: e.name):
+                log = (os.path.basename(entry.log_path) if entry.log_path
+                       else "none found (no scale bar)")
+                item = QTreeWidgetItem(
+                    [entry.name, os.path.basename(entry.npz_path), log])
+                tip = entry.npz_path + (f"\n{entry.log_path}" if entry.log_path else "")
+                for col in range(3):
+                    item.setToolTip(col, tip)
+                table.addTopLevelItem(item)
+            self.finish_table(table, sort_col=0)
+            layout.addWidget(table, 1)
 
-        table = QTreeWidget()
-        table.setRootIsDecorated(False)
-        table.setIndentation(0)
-        table.setAlternatingRowColors(True)
-        # project.py words an incomplete archive as "<problem> - no <arrays>";
-        # the two halves get their own columns so the table stays narrow
-        table.setHeaderLabels(["File", "Problem", "Missing arrays"])
-        for path, why in sorted(rejected, key=lambda r: (r[1], r[0])):
-            problem, _, missing = why.partition(" - no ")
-            item = QTreeWidgetItem([os.path.basename(path), problem, missing])
-            for col in range(3):
-                item.setToolTip(col, f"{path}\n{why}")
-            table.addTopLevelItem(item)
-        table.setSortingEnabled(True)
-        table.sortByColumn(1, Qt.AscendingOrder)
-        for col in range(3):
-            table.resizeColumnToContents(col)
-        layout.addWidget(table)
+        if rejected:
+            layout.addWidget(QLabel(f"Skipped <b>{len(rejected)}</b> file(s):"))
+            # project.py words an incomplete archive as "<problem> - no <arrays>";
+            # the two halves get their own columns so the table stays narrow
+            table = self.make_table(["File", "Problem", "Missing arrays"])
+            for path, why in sorted(rejected, key=lambda r: (r[1], r[0])):
+                problem, _, missing = why.partition(" - no ")
+                item = QTreeWidgetItem([os.path.basename(path), problem, missing])
+                for col in range(3):
+                    item.setToolTip(col, f"{path}\n{why}")
+                table.addTopLevelItem(item)
+            self.finish_table(table, sort_col=1)
+            layout.addWidget(table, 1)
 
         if any(why.startswith("incomplete") for _, why in rejected):
             note = QLabel("Incomplete NEUSEG output usually means the pipeline "
@@ -3856,18 +3931,36 @@ class ImportReportDialog(QDialog):
             note.setStyleSheet("color: palette(placeholder-text);")
             layout.addWidget(note)
 
+        lines = ([f"imported\t{e.npz_path}\t{e.log_path or ''}" for e in added]
+                 + [f"skipped\t{p}\t{why}" for p, why in rejected])
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         copy_button = QPushButton("Copy List")
-        copy_button.setToolTip("Copy the skipped paths and reasons, tab-separated")
-        copy_button.pressed.connect(lambda: QApplication.clipboard().setText(
-            "\n".join(f"{p}\t{why}" for p, why in rejected)))
+        copy_button.setToolTip("Copy the imported and skipped paths, tab-separated")
+        copy_button.pressed.connect(
+            lambda: QApplication.clipboard().setText("\n".join(lines)))
         buttons.addWidget(copy_button)
         buttons.addStretch()
         ok_button = QPushButton("OK")
         ok_button.setDefault(True)
         ok_button.pressed.connect(self.accept)
         buttons.addWidget(ok_button)
+
+    @staticmethod
+    def make_table(headers):
+        table = QTreeWidget()
+        table.setRootIsDecorated(False)
+        table.setIndentation(0)
+        table.setAlternatingRowColors(True)
+        table.setHeaderLabels(headers)
+        return table
+
+    @staticmethod
+    def finish_table(table, sort_col):
+        table.setSortingEnabled(True)
+        table.sortByColumn(sort_col, Qt.AscendingOrder)
+        for col in range(table.columnCount()):
+            table.resizeColumnToContents(col)
 
 
 class ManualImportDialog(QDialog):
@@ -5178,6 +5271,68 @@ class GMMWindow(QWidget):
                              f"   at pixel (x={col}, y={row})")
         self.canvas.draw_idle()
         self.hovered.emit((row, col))
+
+
+# ---------------------------------------------------------------------------
+# ROI orientation
+# ---------------------------------------------------------------------------
+
+def roi_kind(annotation):
+    """"GM" or "WM", for ROI names and the ROI list. A ManualSeg is a GM
+    strip (CSF on one side, GM/WM boundary on the other), so it counts as GM."""
+    return "GM" if annotation.is_gm or annotation.is_seg else "WM"
+
+def roi_centre(annotation):
+    """Middle of an ROI's bounding box, in slide pixels, from whichever of its
+    curves it has. A GM ROI read back from file has its four curves but no
+    closed polygon, so the polygon alone is not enough."""
+    parts = [getattr(annotation, name, None)
+             for name in ("roi", "wm_roi", "csf_gm_seg", "gm_wm_seg")]
+    parts = [np.asarray(p, dtype=float).reshape(-1, 2) for p in parts
+             if p is not None and len(p)]
+    if not parts:
+        return None
+    xy = np.concatenate(parts)
+    return (xy.min(axis=0) + xy.max(axis=0)) / 2
+
+
+def upright_rotation(annotation):
+    """The view angle, in degrees clockwise, that shows a GM-type ROI with the
+    CSF boundary along the top and the GM/WM boundary along the bottom, both
+    as level as they can be. None for ROIs without those two curves.
+
+    The level direction is the mean of the two boundary chords, so a curved
+    or uneven strip still comes out level overall. Which way is down is the
+    side the GM/WM boundary is on, seen from the CSF boundary.
+    """
+    if not (annotation.is_gm or annotation.is_seg):
+        return None
+    csf = np.asarray(annotation.csf_gm_seg, dtype=float)
+    gm = np.asarray(annotation.gm_wm_seg, dtype=float)
+    if len(csf) < 2 or len(gm) < 2:
+        return None
+
+    def unit(v):
+        n = np.hypot(*v)
+        return v / n if n > 0 else v
+
+    along_csf = unit(csf[-1] - csf[0])
+    along_gm = unit(gm[-1] - gm[0])
+    # the curves may run in opposite directions, which would cancel out
+    if along_csf @ along_gm < 0:
+        along_gm = -along_gm
+    along = along_csf + along_gm
+    if not along.any():
+        return None
+
+    # perpendicular to the strip, pointing from CSF towards GM/WM
+    down = np.array([-along[1], along[0]])
+    if down @ (gm.mean(axis=0) - csf.mean(axis=0)) < 0:
+        down = -down
+
+    # image y points down and the view turns clockwise, so `down` lands on
+    # screen-down (90 degrees) after turning by 90 minus its own angle
+    return 90.0 - math.degrees(math.atan2(down[1], down[0]))
 
 
 # ---------------------------------------------------------------------------
